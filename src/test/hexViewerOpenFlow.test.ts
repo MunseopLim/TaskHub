@@ -286,15 +286,25 @@ suite('Hex Viewer 진입점 (openHexViewerFile)', () => {
             assert.strictEqual(created.length, 3);
             assert.strictEqual(shownErrors.length, 1);
             assert.match(shownErrors[0], /7/, '오류 위치(글자)를 알려 준다');
+
+            // 끝 주소 없이 *로 끝난 hexdump: 생략된 바이트 수를 알 수 없다고 * 줄 위치와 함께 알린다.
+            await vscode.env.clipboard.writeText('00000000  41 41 41 41 41 41 41 41  41 41 41 41 41 41 41 41  |AAAAAAAAAAAAAAAA|\n*');
+            await openHexFromClipboard(context);
+            assert.strictEqual(created.length, 3);
+            assert.strictEqual(shownErrors.length, 2);
+            assert.match(shownErrors[1], /\*/);
+            assert.match(shownErrors[1], /hexdump -Cv/);
+            assert.match(shownErrors[1], /2번째 줄|line 2/);
         } finally {
             quickPick.restore();
             created.forEach(fake => fake.dispose());
         }
     });
 
-    test('TaskHub에서 복사한 텍스트는 원본 바이트와 표시 형식을 되살리고, 새 탭은 바이너리로 저장한다', async () => {
+    test('TaskHub에서 복사한 텍스트는 원본 바이트와 표시 형식을 되살리되, 순서가 텍스트로 정해지지 않으면 다시 묻고, 새 탭은 바이너리로 저장한다', async () => {
         const created = installFakePanelFactory();
-        const quickPick = stubQuickPick(() => 'written');
+        let choice: 'written' | 'little' = 'little';
+        const quickPick = stubQuickPick(() => choice);
         const sourcePath = path.join(tempDir, 'source.bin');
         const outputPath = path.join(tempDir, 'pasted.bin');
         await fs.promises.writeFile(sourcePath, Buffer.from([0x08, 0, 0, 0x20]));
@@ -315,10 +325,24 @@ suite('Hex Viewer 진입점 (openHexViewerFile)', () => {
             await vscode.env.clipboard.writeText('20000008');
             await source.sendMessageAsync({ command: 'rememberHexCopy', text: '20000008', hex: '08000020', unitSize: 4, endian: 'little' });
             await openHexFromClipboard(context);
-            assert.strictEqual(quickPick.picks.length, 0, 'TaskHub에서 복사한 값은 순서를 다시 묻지 않는다');
+            // 같은 글자를 다른 앱에서 다시 복사했을 수도 있어 여러 바이트 값의 순서는 다시 묻는다.
+            // TaskHub에서 복사할 때의 순서를 맨 앞에 두고, 그 순서를 고르면 기억한 Unit·Endian으로 연다.
+            assert.strictEqual(quickPick.picks.length, 1, '여러 바이트 값은 기억한 복사여도 순서를 묻는다');
+            assert.deepStrictEqual(quickPick.picks[0].items.map(item => item.order), ['little', 'written']);
+            assert.match(quickPick.picks[0].items[0].description, /^(TaskHub 복사 순서|TaskHub copy order) · 08 00 00 20$/);
+            assert.strictEqual(quickPick.picks[0].items[1].description, '20 00 00 08');
             assert.match(created[1].panel.webview.html, /const INITIAL_PREFERENCES = \{"unitSize":4,"endian":"little",/);
+            assert.match(created[1].panel.webview.html, /TaskHub에서 복사한 바이트|Bytes copied from TaskHub/);
             created[1].sendReady();
             assert.deepStrictEqual(Array.from(created[1].posted[0].data), [0x08, 0, 0, 0x20]);
+
+            // 외부 앱에서 같은 글자를 적힌 순서로 복사한 경우: 고른 순서대로 열고 기억한 바이트를 쓰지 않는다.
+            choice = 'written';
+            await openHexFromClipboard(context);
+            assert.strictEqual(quickPick.picks.length, 2);
+            assert.match(created[2].panel.webview.html, /const INITIAL_PREFERENCES = \{"unitSize":4,"endian":"big",/);
+            created[2].sendReady();
+            assert.deepStrictEqual(Array.from(created[2].posted[0].data), [0x20, 0, 0, 0x08]);
 
             // 우클릭 메뉴의 원본 바이트 복사: 메뉴를 연 웹뷰에 요청하고, 파일 순서 텍스트를 쓴다.
             await source.sendMessageAsync({ command: 'hexContextMenu' });
@@ -328,22 +352,64 @@ suite('Hex Viewer 진입점 (openHexViewerFile)', () => {
             assert.strictEqual(await vscode.env.clipboard.readText(), '08 00 00 20');
             assert.deepStrictEqual(source.posted.at(-1), { command: 'hexClipboardCopied', mode: 'raw' });
             await openHexFromClipboard(context);
-            assert.match(created[2].panel.webview.html, /const INITIAL_PREFERENCES = \{"unitSize":4,"endian":"big",/);
+            assert.strictEqual(quickPick.picks.length, 2, '바이트 목록은 순서가 정해져 있어 묻지 않고 기억한 Unit·Endian으로 연다');
+            assert.match(created[3].panel.webview.html, /const INITIAL_PREFERENCES = \{"unitSize":4,"endian":"big",/);
 
             // 빈 주소가 섞여 원본 바이트로 되살릴 수 없는 표시값은 기억하지 않고 텍스트로 해석한다.
             await source.sendMessageAsync({ command: 'copyDisplayText', text: '20000008', unitSize: 4, endian: 'little' });
             assert.strictEqual(await vscode.env.clipboard.readText(), '20000008');
             await openHexFromClipboard(context);
-            assert.strictEqual(quickPick.picks.length, 1);
+            assert.strictEqual(quickPick.picks.length, 3);
+            assert.deepStrictEqual(quickPick.picks[2].items.map(item => item.order), ['written', 'little'], '기억한 순서가 없으면 기본 순서로 묻는다');
 
             // 다른 곳에서 클립보드를 바꾸면 기억한 내용을 쓰지 않는다.
             await source.sendMessageAsync({ command: 'rememberHexCopy', text: '20000008', hex: '08000020', unitSize: 4, endian: 'little' });
             await vscode.env.clipboard.writeText('20000008 ');
             await openHexFromClipboard(context);
-            assert.strictEqual(quickPick.picks.length, 1, '앞뒤 공백만 다른 같은 텍스트는 같은 복사로 본다');
+            assert.strictEqual(quickPick.picks.length, 4);
+            assert.deepStrictEqual(quickPick.picks[3].items.map(item => item.order), ['little', 'written'], '앞뒤 공백만 다른 같은 텍스트는 같은 복사로 본다');
             await vscode.env.clipboard.writeText('20000009');
             await openHexFromClipboard(context);
-            assert.strictEqual(quickPick.picks.length, 2);
+            assert.strictEqual(quickPick.picks.length, 5);
+            assert.deepStrictEqual(quickPick.picks[4].items.map(item => item.order), ['written', 'little']);
+            assert.ok(quickPick.picks[4].items.every(item => !/TaskHub 복사 순서|TaskHub copy order/.test(item.description)));
+
+            // Big Endian 표시에서 복사했으면 적힌 순서가 앞에 오고, 다른 항목은 TaskHub를 다시 가리키지 않는다.
+            await source.sendMessageAsync({ command: 'rememberHexCopy', text: '08000020', hex: '08000020', unitSize: 4, endian: 'big' });
+            await vscode.env.clipboard.writeText('08000020');
+            choice = 'written';
+            const beforeBig = created.length;
+            await openHexFromClipboard(context);
+            assert.strictEqual(quickPick.picks.length, 6);
+            const bigItems = quickPick.picks[5].items;
+            assert.deepStrictEqual(bigItems.map(item => item.order), ['written', 'little']);
+            assert.match(bigItems[0].description, /TaskHub/);
+            assert.doesNotMatch(bigItems[1].detail, /TaskHub/);
+            assert.match(created[beforeBig].panel.webview.html, /const INITIAL_PREFERENCES = \{"unitSize":4,"endian":"big",/);
+            assert.match(created[beforeBig].panel.webview.html, /TaskHub에서 복사한 바이트|Bytes copied from TaskHub/);
+
+            // 두 순서의 결과가 같은 값은 고를 것이 없으므로 묻지 않는다.
+            await vscode.env.clipboard.writeText('00000000 FFFFFFFF');
+            await openHexFromClipboard(context);
+            assert.strictEqual(quickPick.picks.length, 6);
+            const same = created[created.length - 1];
+            same.sendReady();
+            assert.deepStrictEqual(Array.from(same.posted[0].data), [0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+            // TaskHub에서 복사한 그런 값은 묻지 않고 기억한 Unit·Endian으로 연다.
+            await source.sendMessageAsync({ command: 'rememberHexCopy', text: '00000000', hex: '00000000', unitSize: 4, endian: 'little' });
+            await vscode.env.clipboard.writeText('00000000');
+            await openHexFromClipboard(context);
+            assert.strictEqual(quickPick.picks.length, 6);
+            assert.match(created[created.length - 1].panel.webview.html, /const INITIAL_PREFERENCES = \{"unitSize":4,"endian":"little",/);
+            // Hex로 읽을 수 없는 표시값도 기억한 원본 바이트로 연다.
+            await source.sendMessageAsync({ command: 'rememberHexCopy', text: 'ABC?', hex: '414243', unitSize: 1, endian: 'big' });
+            await vscode.env.clipboard.writeText('ABC?');
+            const errorsBefore = shownErrors.length;
+            await openHexFromClipboard(context);
+            assert.strictEqual(shownErrors.length, errorsBefore);
+            const unreadable = created[created.length - 1];
+            unreadable.sendReady();
+            assert.deepStrictEqual(Array.from(unreadable.posted[0].data), [0x41, 0x42, 0x43]);
 
             // 원본 파일 탭에는 저장 기능이 없다.
             await source.sendMessageAsync({ command: 'saveClipboardBinary' });

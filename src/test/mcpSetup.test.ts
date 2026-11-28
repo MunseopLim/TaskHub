@@ -64,8 +64,8 @@ suite('MCP 설정 복사', () => {
 
     test('VSIX에 확장의 CLI와 CLI가 읽는 파일이 들어가고 tgz 전용 실행 파일은 빠진다', async function () {
         this.timeout(60_000);
-        const { listFiles } = require('@vscode/vsce') as { listFiles(options: { cwd: string; packageManager: string }): Promise<string[]> };
-        const files = new Set((await listFiles({ cwd: extensionRoot, packageManager: 'none' })).map(file => file.replace(/\\/g, '/')));
+        const { listFiles } = require('@vscode/vsce') as { listFiles(options: { cwd: string }): Promise<string[]> };
+        const files = new Set((await listFiles({ cwd: extensionRoot })).map(file => file.replace(/\\/g, '/')));
         for (const file of ['dist/cli.js', 'dist/actionsValidator.js', 'dist/regexWorker.js', 'package.json']) {
             assert.ok(files.has(file), `${file} must ship in the VSIX`);
         }
@@ -204,10 +204,19 @@ suite('MCP 설정 복사', () => {
     });
 
     test('서버 이름은 프로젝트 폴더에서 만들고 클라이언트가 받는 문자만 쓴다', () => {
-        assert.strictEqual(mcpServerName('/work/My Firmware (v2)'), 'taskhub-my-firmware-v2');
-        assert.strictEqual(mcpServerName('C:\\work\\board_A'.split('\\').join(path.sep)), 'taskhub-board_a');
-        assert.strictEqual(mcpServerName('/work/펌웨어'), 'taskhub');
-        assert.match(mcpServerName('/work/' + 'a'.repeat(39) + '-b'), /^taskhub-a{39}$/);
+        const hashed = (prefix: string) => new RegExp(`^${prefix}-[0-9a-f]{6}$`);
+        assert.match(mcpServerName('/work/My Firmware (v2)', 'linux'), hashed('taskhub-my-firmware-v2'));
+        assert.match(mcpServerName('C:\\work\\board_A', 'win32'), hashed('taskhub-board_a'));
+        assert.match(mcpServerName('/work/펌웨어', 'darwin'), hashed('taskhub'));
+        assert.match(mcpServerName('/work/' + 'a'.repeat(39) + '-b', 'linux'), hashed('taskhub-a{39}'));
+        // Same folder name in different projects, and folders without ASCII letters, stay apart in one client.
+        assert.notStrictEqual(mcpServerName('/teamA/firmware', 'linux'), mcpServerName('/teamB/firmware', 'linux'));
+        assert.notStrictEqual(mcpServerName('/work/펌웨어', 'linux'), mcpServerName('/work/설정', 'linux'));
+        // Copying again for the same folder replaces the client entry instead of adding another.
+        assert.strictEqual(mcpServerName('/teamA/firmware/', 'linux'), mcpServerName('/teamA/firmware', 'linux'));
+        assert.strictEqual(mcpServerName('C:\\Work\\FW', 'win32'), mcpServerName('c:\\work\\fw\\', 'win32'));
+        assert.notStrictEqual(mcpServerName('/work/FW', 'linux'), mcpServerName('/work/fw', 'linux'));
+        assert.strictEqual(mcpServerName('/teamA/firmware'), mcpServerName('/teamA/firmware', process.platform));
     });
 
     test('복사 안내는 형식별로 붙여 넣을 곳과 --trust 위치를 알리고, 원격 창에서는 원격 호스트에서만 동작함을 알린다', () => {

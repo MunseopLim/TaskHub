@@ -13,7 +13,7 @@
 
 export type HexClipboardFormat = 'hex' | 'xxd' | 'hexdump' | 'memory' | 'cArray';
 
-export type HexClipboardErrorReason = 'empty' | 'invalid-character' | 'odd-digits' | 'missing-byte' | 'too-large';
+export type HexClipboardErrorReason = 'empty' | 'invalid-character' | 'odd-digits' | 'missing-byte' | 'too-large' | 'bad-repeat';
 
 export type HexClipboardParseResult =
     | {
@@ -36,7 +36,7 @@ const MAX_VALUE_TOKEN_BYTES = 8;
 
 const XXD_LINE = /^\s*[0-9a-f]{4,16}:(?: [0-9a-f]{2,})+/i;
 const HEXDUMP_ASCII = / {2}\|[^\n]*\|\s*$/;
-const COLON_ADDRESS = /^\s*(?:0x[0-9a-f]+|[0-9a-f]{4,})(?:\s*<[^>\n]*>)?:/i;
+const COLON_ADDRESS = /^\s*(?:0x([0-9a-f]+)|([0-9a-f]{4,}))(?:\s*<[^>\n]*>)?:/i;
 
 /** 문자열 위치를 1부터 세는 줄·글자 번호로 바꾼다. */
 function positionAt(text: string, index: number): { line: number; column: number } {
@@ -51,23 +51,48 @@ function positionAt(text: string, index: number): { line: number; column: number
     return { line, column: index - lineStart + 1 };
 }
 
-/** 위치를 유지하도록 지울 구간을 같은 길이의 공백(줄바꿈은 유지)으로 바꾼다. */
-function blank(text: string, start: number, end: number): string {
-    return text.slice(0, start) + text.slice(start, end).replace(/[^\n]/g, ' ') + text.slice(end);
+/** 위치를 유지하도록 글자를 같은 길이의 공백(줄바꿈은 유지)으로 바꾼다. */
+function blankText(text: string): string {
+    return text.replace(/[^\n]/g, ' ');
+}
+
+/**
+ * C 주석을 한 번 훑어 같은 길이의 공백으로 지운다. 주석마다 전체 문자열을 다시 만들거나,
+ * 닫히지 않은 `/*`마다 끝까지 다시 찾으면 주석이 많은 입력에서 확장 호스트가 멈춘다.
+ * 닫히지 않은 `/*`는 주석으로 보지 않고 그대로 둬 그 자리를 오류로 알린다.
+ */
+function stripComments(text: string): string {
+    const pattern = /\/\*|\/\/[^\n]*/g;
+    const parts: string[] = [];
+    let last = 0;
+    let unclosed = false;
+    for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+        let end = match.index + match[0].length;
+        if (match[0] === '/*') {
+            // 한 번 닫는 `*/`가 없으면 뒤의 `/*`도 닫히지 않으므로 다시 찾지 않는다.
+            const close = unclosed ? -1 : text.indexOf('*/', match.index + 2);
+            if (close < 0) {
+                unclosed = true;
+                pattern.lastIndex = match.index + 1;
+                continue;
+            }
+            end = close + 2;
+        }
+        parts.push(text.slice(last, match.index), blankText(text.slice(match.index, end)));
+        last = end;
+        pattern.lastIndex = end;
+    }
+    parts.push(text.slice(last));
+    return parts.join('');
 }
 
 /** C 주석을 지우고, 중괄호가 있으면 첫 `{`와 마지막 `}` 사이만 남긴다. */
 function stripCSyntax(text: string): { text: string; cArray: boolean } {
-    let result = text;
-    for (const match of text.matchAll(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g)) {
-        result = blank(result, match.index, match.index + match[0].length);
-    }
+    const result = stripComments(text);
     const open = result.indexOf('{');
     const close = result.lastIndexOf('}');
     if (open < 0 || close <= open) { return { text: result, cArray: false }; }
-    result = blank(result, close, result.length);
-    result = blank(result, 0, open + 1);
-    return { text: result, cArray: true };
+    return { text: blankText(result.slice(0, open + 1)) + result.slice(open + 1, close) + blankText(result.slice(close)), cArray: true };
 }
 
 export function parseHexClipboardText(input: string, maxBytes: number): HexClipboardParseResult {
@@ -94,19 +119,37 @@ export function parseHexClipboardText(input: string, maxBytes: number): HexClipb
     const digits: string[] = [];
     let digitCount = 0;
     let lineStart = 0;
+    // `hexdump -C`와 `xxd -a`는 앞 줄과 같은 줄들을 `*` 한 줄로 줄인다. 다음 주소 줄을 보고
+    // 몇 줄을 줄였는지 계산해 앞 줄을 그만큼 되풀이한다.
+    // 주소는 16자리까지 오므로 Number의 정밀도를 넘을 수 있어 BigInt로 계산한다.
+    let previousLine: { address: bigint; firstToken: number; tokenCount: number; byteCount: number } | undefined;
+    let repeatAt: number | undefined;
+    const badRepeat = (at: number): HexClipboardParseResult => ({ ok: false, reason: 'bad-repeat', ...positionAt(normalized, at) });
     for (const line of lines) {
         let start = 0;
         let end = line.length;
+        let address: bigint | undefined;
+        if ((format === 'hexdump' || format === 'xxd') && line.trim() === '*') {
+            const at = lineStart + line.indexOf('*');
+            if (!previousLine || repeatAt !== undefined) { return badRepeat(at); }
+            repeatAt = at;
+            lineStart += line.length + 1;
+            continue;
+        }
         if (format === 'hexdump') {
             const ascii = HEXDUMP_ASCII.exec(line);
             if (ascii) { end = ascii.index; }
             // 줄 첫 토큰은 주소다. 마지막 줄처럼 주소만 있는 줄은 건너뛴다.
-            const address = /^\s*[0-9a-f]+/i.exec(line);
-            if (address) { start = address[0].length; }
+            const addressMatch = /^\s*([0-9a-f]+)/i.exec(line);
+            if (addressMatch) {
+                start = addressMatch[0].length;
+                address = BigInt(`0x${addressMatch[1]}`);
+            }
         } else if (format === 'xxd' || format === 'memory') {
-            const address = COLON_ADDRESS.exec(line);
-            if (address) {
-                start = address[0].length;
+            const addressMatch = COLON_ADDRESS.exec(line);
+            if (addressMatch) {
+                start = addressMatch[0].length;
+                if (format === 'xxd') { address = BigInt(`0x${addressMatch[1] ?? addressMatch[2]}`); }
                 // 주소가 붙은 줄의 ASCII 열은 두 칸 이상의 공백 뒤에 온다. xxd는 구조가
                 // 정해져 있어 항상 자른다. 다른 메모리 창은 열을 두 칸으로 띄우기도 하므로,
                 // 그 뒤에 Hex로 읽을 수 없는 글자가 있을 때만 ASCII 열로 보고 자른다.
@@ -122,6 +165,24 @@ export function parseHexClipboardText(input: string, maxBytes: number): HexClipb
                 }
             }
         }
+
+        if (repeatAt !== undefined && address !== undefined && previousLine) {
+            const skipped = address - (previousLine.address + BigInt(previousLine.byteCount));
+            // 도구는 한 줄 이상을 줄일 때만 `*`를 쓴다. 0줄이거나 줄 단위가 아니면 앞뒤 줄이 맞지 않는다.
+            if (skipped <= 0n || skipped % BigInt(previousLine.byteCount) !== 0n) { return badRepeat(repeatAt); }
+            if (skipped > BigInt(maxBytes) || digitCount + Number(skipped) * 2 > maxBytes * 2) { return { ok: false, reason: 'too-large' }; }
+            const gap = Number(skipped);
+            const tokens = digits.slice(previousLine.firstToken, previousLine.firstToken + previousLine.tokenCount);
+            const sizes = tokenSizes.slice(previousLine.firstToken, previousLine.firstToken + previousLine.tokenCount);
+            for (let copy = 0; copy < gap / previousLine.byteCount; copy++) {
+                digits.push(...tokens);
+                tokenSizes.push(...sizes);
+            }
+            digitCount += gap * 2;
+            repeatAt = undefined;
+        }
+        const lineFirstToken = digits.length;
+        const lineDigits = digitCount;
 
         const area = line.slice(start, end);
         let index = 0;
@@ -160,8 +221,18 @@ export function parseHexClipboardText(input: string, maxBytes: number): HexClipb
             digits.push(token);
             tokenSizes.push(token.length / 2);
         }
+        // `*` 다음에는 주소 줄이 와야 한다. 일부만 잘라 복사해 주소 없는 줄이 끼면 위치를 알 수 없다.
+        if (repeatAt !== undefined && digits.length > lineFirstToken) { return badRepeat(repeatAt); }
+        if (address !== undefined && digits.length > lineFirstToken) {
+            previousLine = {
+                address, firstToken: lineFirstToken, tokenCount: digits.length - lineFirstToken,
+                byteCount: (digitCount - lineDigits) / 2,
+            };
+        }
         lineStart += line.length + 1;
     }
+    // 끝 주소 줄 없이 `*`로 끝나면 줄인 바이트 수를 알 수 없다.
+    if (repeatAt !== undefined) { return badRepeat(repeatAt); }
 
     if (digitCount === 0) { return { ok: false, reason: 'empty' }; }
     const bytes = new Uint8Array(digitCount / 2);

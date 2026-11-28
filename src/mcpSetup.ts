@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import { createHash } from 'crypto';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { t } from './i18n';
@@ -103,11 +104,20 @@ export function nodeMajor(version: string): number {
 /**
  * One server name per project folder, so several projects can be registered in a client's user-level
  * configuration (Codex keeps one global list). Names stay within what MCP clients accept.
+ *
+ * Folder names repeat across projects (`teamA/firmware`, `teamB/firmware`) and some have no ASCII letters
+ * at all, so a short hash of the full path keeps the names apart. Copying again for the same folder gives
+ * the same name, so the client entry is replaced rather than duplicated. Windows paths are compared
+ * case-insensitively, as the file system does.
  */
-export function mcpServerName(workspace: string): string {
-    const slug = path.basename(workspace).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40)
+export function mcpServerName(workspace: string, platform: NodeJS.Platform = process.platform): string {
+    const paths = platform === 'win32' ? path.win32 : path.posix;
+    const resolved = paths.resolve(workspace);
+    const key = platform === 'win32' ? resolved.toLowerCase() : resolved;
+    const suffix = createHash('sha256').update(key).digest('hex').slice(0, 6);
+    const slug = paths.basename(resolved).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40)
         .replace(/-+$/, '');
-    return slug ? `taskhub-${slug}` : 'taskhub';
+    return slug ? `taskhub-${slug}-${suffix}` : `taskhub-${suffix}`;
 }
 
 export interface McpServerCommand {

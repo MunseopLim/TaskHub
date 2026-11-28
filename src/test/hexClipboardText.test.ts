@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import { spawnSync } from 'child_process';
 import { parseHexClipboardText, toLittleEndianTokens, uniformTokenUnit } from '../hexClipboardText';
 
 const MAX = 1024;
@@ -74,6 +75,86 @@ suite('클립보드 텍스트를 바이트로 읽기', () => {
         assert.strictEqual(result.bytes.length, 40);
         assert.strictEqual(hex(result.bytes.subarray(8, 12)), '01020008');
         assert.strictEqual(hex(result.bytes.subarray(32)), '5461736B48756220');
+    });
+
+    test('hexdump -C와 xxd -a가 *로 줄인 반복 줄은 앞뒤 주소로 몇 줄인지 계산해 되살린다', () => {
+        const repeated = parseOk([
+            '00000000  41 41 41 41 41 41 41 41  41 41 41 41 41 41 41 41  |AAAAAAAAAAAAAAAA|',
+            '*',
+            '00000030  62 63 64                                          |bcd|',
+            '00000033',
+        ].join('\n'));
+        assert.strictEqual(hex(repeated.bytes), '41'.repeat(48) + '626364');
+        assert.strictEqual(repeated.tokenSizes.length, 51);
+        // A run that reaches the end: only the final address tells how long it was.
+        assert.strictEqual(hex(parseOk('00000000  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|\n*\n00000040').bytes),
+            '00'.repeat(64));
+        const xxd = parseOk([
+            '00000000: 0000 0000 0000 0000 0000 0000 0000 0000  ................',
+            '*',
+            '00000030: 0000 0000 0000 0000 0000 0000 0000 cafe  ................',
+        ].join('\n'));
+        assert.strictEqual(hex(xxd.bytes), '00'.repeat(62) + 'CAFE');
+        assert.strictEqual(xxd.orderFixed, true);
+        // 16-digit addresses (xxd -o) exceed Number precision; the skipped row count must still be exact.
+        const high = parseOk([
+            'ffffffff80000000: 4142 4344 4546 4748 494a 4b4c 4d4e 4f50  ABCDEFGHIJKLMNOP',
+            'ffffffff80000010: 0000 0000 0000 0000 0000 0000 0000 0000  ................',
+            '*',
+            'ffffffff80000050: 0102 03                                  ...',
+        ].join('\n'));
+        assert.strictEqual(hex(high.bytes), '4142434445464748494A4B4C4D4E4F50' + '00'.repeat(64) + '010203');
+        // xxd -c 8: the repeated row is the previous row's width, not 16.
+        assert.strictEqual(hex(parseOk('00000000: 0000 0000 0000 0000  ........\n*\n00000018: ff                   .').bytes),
+            '00'.repeat(24) + 'FF');
+
+        // The tools themselves, where installed (macOS, most Linux): compare with the bytes they were given.
+        const input = Buffer.concat([Buffer.alloc(40, 0x41), Buffer.from('TaskHub'), Buffer.alloc(70), Buffer.from([1, 2, 3])]);
+        for (const [tool, args] of [['hexdump', ['-C']], ['xxd', ['-a']]] as const) {
+            const run = spawnSync(tool, [...args], { input, encoding: 'utf8' });
+            if (run.error || run.status !== 0) { continue; }
+            assert.ok(run.stdout.includes('\n*\n'), `${tool} collapsed a run:\n${run.stdout}`);
+            assert.strictEqual(hex(parseOk(run.stdout).bytes), input.toString('hex').toUpperCase(), tool);
+        }
+    });
+
+    test('줄인 바이트 수를 알 수 없는 반복 줄은 그 줄 위치와 함께 거부한다', () => {
+        const row = '00000000  41 41 41 41 41 41 41 41  41 41 41 41 41 41 41 41  |AAAAAAAAAAAAAAAA|';
+        for (const [text, line] of [
+            [`${row}\n*`, 2],                                  // no closing address
+            [`*\n${row}\n00000010`, 1],                        // nothing to repeat
+            [`${row}\n*\n00000018`, 2],                        // not a whole number of rows
+            [`${row}\n*\n*\n00000030`, 3],                    // a second * without an address between
+            [`00000010  41  |A|\n*\n00000000`, 2],            // address goes backwards
+            [`${row}\n*\n00000010  42  |B|`, 2],               // a * standing for zero rows
+            [`${row}\n*\n42 42\n00000030`, 2],                // a data line without an address before the next address
+        ] as const) {
+            assert.deepStrictEqual(parseHexClipboardText(text, MAX), { ok: false, reason: 'bad-repeat', line, column: 1 }, text);
+        }
+        assert.deepStrictEqual(parseHexClipboardText(`${row}\n*\n00100000`, MAX), { ok: false, reason: 'too-large' });
+        assert.deepStrictEqual(parseHexClipboardText(`${row}\n*\nffffffffffffff00`, MAX), { ok: false, reason: 'too-large' });
+        // Outside dumps a * stays an invalid character.
+        assert.strictEqual((parseHexClipboardText('08 00\n*\n20', MAX) as { reason: string }).reason, 'invalid-character');
+    });
+
+    test('주석이 많은 C 배열도 입력 길이에 비례하는 시간에 읽는다', function () {
+        this.timeout(10_000);
+        const lines = 60_000;
+        const text = 'const uint8_t data[] = {\n' + Array.from({ length: lines }, (_, i) => `0x${(i & 0xff).toString(16).padStart(2, '0')}, // byte ${i}`).join('\n') + '\n};';
+        const started = Date.now();
+        const result = parseHexClipboardText(text, 1024 * 1024);
+        const elapsed = Date.now() - started;
+        assert.ok(result.ok && result.format === 'cArray' && result.bytes.length === lines, JSON.stringify(result).slice(0, 200));
+        assert.ok(elapsed < 1500, `${lines} commented lines took ${elapsed} ms`);
+        // Unclosed /* are left in place (and reported), without rescanning to the end for each one.
+        const unclosed = '{ ' + '/* 0x01, '.repeat(100_000);
+        const unclosedStarted = Date.now();
+        assert.strictEqual((parseHexClipboardText(unclosed, 1024 * 1024) as { reason: string }).reason, 'invalid-character');
+        assert.ok(Date.now() - unclosedStarted < 1500, `unclosed comments took ${Date.now() - unclosedStarted} ms`);
+        assert.strictEqual(hex(parseOk('{ 0x01, /* 0x02 */ 0x03 // 0x04\n, 0x05 } /* trailing').bytes), '010305');
+        // Comments and the text outside the braces still keep error positions on the original line and column.
+        assert.deepStrictEqual(parseHexClipboardText('/* a */ x = { 0x08, /* b */ 0xZZ };', MAX),
+            { ok: false, reason: 'invalid-character', line: 1, column: 31 });
     });
 
     test('디버거·gdb 메모리 창은 주소를 걸러 내고 ASCII 열이 있을 때만 자른다', () => {

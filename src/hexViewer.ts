@@ -202,9 +202,16 @@ function describeClipboardError(result: { reason: string; line?: number; column?
                 `A hex value has an odd number of digits${where}. Write two digits per byte or add 0x.`);
         case 'missing-byte':
             return t(`0x 뒤에 Hex 숫자가 없습니다${where}.`, `0x is not followed by hex digits${where}.`);
+        case 'bad-repeat':
+            return t(`* 줄이 생략한 바이트 수를 알 수 없습니다${where}. * 바로 앞과 뒤의 주소 줄까지 함께 복사하거나, 생략 없이 출력하는 hexdump -Cv 또는 xxd(-a 없이)를 사용하세요.`,
+                `Can't tell how many bytes the repeat line (*) skips${where}. Include the address lines right before and after it, or use output without skipping: hexdump -Cv, or xxd without -a.`);
         default:
             return t(`Hex로 읽을 수 없는 글자가 있습니다${where}.`, `Found a character that is not hex${where}.`);
     }
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+    return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
 function previewBytes(bytes: Uint8Array): string {
@@ -219,52 +226,75 @@ function previewBytes(bytes: Uint8Array): string {
 export async function openHexFromClipboard(context: vscode.ExtensionContext): Promise<void> {
     const text = await vscode.env.clipboard.readText();
     const remembered = lastHexCopy && normalizeClipboardText(text) === lastHexCopy.text ? lastHexCopy : undefined;
-    if (remembered) {
-        openHexClipboardPreview(context, {
-            bytes: remembered.bytes,
-            preferences: { unitSize: remembered.unitSize, endian: remembered.endian },
-            note: t(
-                `TaskHub에서 복사한 바이트 · ${remembered.bytes.length}바이트`,
-                `Bytes copied from TaskHub · ${remembered.bytes.length} bytes`
-            ),
-        });
-        return;
-    }
+    const openRemembered = (copy: NonNullable<typeof lastHexCopy>) => openHexClipboardPreview(context, {
+        bytes: copy.bytes,
+        preferences: { unitSize: copy.unitSize, endian: copy.endian },
+        note: t(
+            `TaskHub에서 복사한 바이트 · ${copy.bytes.length}바이트`,
+            `Bytes copied from TaskHub · ${copy.bytes.length} bytes`
+        ),
+    });
 
     const parsed = parseHexClipboardText(text, HEX_CLIPBOARD_MAX_BYTES);
+    // 같은 글자를 다른 앱에서 다시 복사했을 수도 있으므로, 텍스트만으로 바이트 순서가 정해지지
+    // 않으면 기억한 복사본이 있어도 아래에서 순서를 묻는다. 순서가 정해지거나(`00000000`처럼 두
+    // 순서의 결과가 같은 경우 포함) Hex로 읽을 수 없는 표시값이면 기억한 원본 바이트와 Unit·Endian을
+    // 그대로 되살린다.
+    const little = parsed.ok && !parsed.orderFixed ? toLittleEndianTokens(parsed.bytes, parsed.tokenSizes) : undefined;
+    const ambiguous = parsed.ok && little !== undefined && !sameBytes(little, parsed.bytes);
+    if (remembered && !ambiguous) {
+        openRemembered(remembered);
+        return;
+    }
     if (!parsed.ok) {
         void vscode.window.showErrorMessage(describeClipboardError(parsed));
         return;
     }
     const formatLabel = describeClipboardFormat(parsed.format);
     let order: 'written' | 'little' = 'written';
-    if (!parsed.orderFixed) {
+    if (ambiguous && little) {
         const unit = uniformTokenUnit(parsed.tokenSizes);
-        const little = toLittleEndianTokens(parsed.bytes, parsed.tokenSizes);
         const writtenLabel = t('적힌 순서 그대로', 'As written');
         const littleLabel = unit > 1
             ? t(`${unit}바이트 Little Endian 값`, `${unit}-byte little-endian values`)
             : t('값마다 Little Endian', 'Little-endian per value');
-        const picked = await vscode.window.showQuickPick([
+        // TaskHub에서 마지막으로 복사한 것과 같은 바이트가 되는 순서를 맨 앞에 두고, 잘리지 않는
+        // description에 표시한다. 그때는 다른 항목이 TaskHub를 다시 가리키지 않게 한다.
+        const rememberedOrder = !remembered ? undefined
+            : sameBytes(parsed.bytes, remembered.bytes) ? 'written' as const
+                : sameBytes(little, remembered.bytes) ? 'little' as const : undefined;
+        const marker = (itemOrder: 'written' | 'little', bytes: Uint8Array) => itemOrder === rememberedOrder
+            ? t(`TaskHub 복사 순서 · ${previewBytes(bytes)}`, `TaskHub copy order · ${previewBytes(bytes)}`)
+            : previewBytes(bytes);
+        const items = [
             {
                 label: writtenLabel, order: 'written' as const,
-                description: previewBytes(parsed.bytes),
+                description: marker('written', parsed.bytes),
                 detail: t('파일에 적힌 순서대로 바이트를 둡니다 (Big Endian 값과 같습니다).',
                     'Keeps bytes in the order they are written (same as big-endian values).'),
             },
             {
                 label: littleLabel, order: 'little' as const,
-                description: previewBytes(little),
-                detail: t('값마다 바이트 순서를 뒤집습니다. TaskHub나 디버거의 Little Endian 표시값을 복사했다면 이것을 고르세요.',
-                    'Reverses the bytes of each value. Choose this for little-endian values copied from TaskHub or a debugger.'),
+                description: marker('little', little),
+                detail: rememberedOrder === 'written'
+                    ? t('값마다 바이트 순서를 뒤집습니다. 디버거 등의 Little Endian 표시값을 복사했다면 이것을 고르세요.',
+                        'Reverses the bytes of each value. Choose this for little-endian values copied from a debugger or similar tool.')
+                    : t('값마다 바이트 순서를 뒤집습니다. TaskHub나 디버거의 Little Endian 표시값을 복사했다면 이것을 고르세요.',
+                        'Reverses the bytes of each value. Choose this for little-endian values copied from TaskHub or a debugger.'),
             },
-        ], {
+        ];
+        if (rememberedOrder === 'little') { items.reverse(); }
+        const picked = await vscode.window.showQuickPick(items, {
             placeHolder: t(
                 `${formatLabel} · ${parsed.bytes.length}바이트 · 여러 바이트로 묶인 값의 바이트 순서를 고르세요`,
                 `${formatLabel} · ${parsed.bytes.length} bytes · Choose the byte order of multi-byte values`
             ),
         });
         if (!picked) { return; }
+        if (remembered && picked.order === rememberedOrder) {
+            openRemembered(remembered);
+            return;
+        }
         order = picked.order;
     }
 
