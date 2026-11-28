@@ -4,7 +4,7 @@
   "description": "%extension.description%",
   "icon": "media/h_icon.png",
   "publisher": "Munseop",
-  "version": "0.9.5",
+  "version": "0.9.6",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -796,6 +796,11 @@
       {
         "command": "taskhub.openHexFromClipboard",
         "title": "%cmd.openHexFromClipboard%",
+        "category": "TaskHub"
+      },
+      {
+        "command": "taskhub.copyMcpConfiguration",
+        "title": "%cmd.copyMcpConfiguration%",
         "category": "TaskHub"
       },
       {

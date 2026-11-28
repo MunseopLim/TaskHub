@@ -31,5 +31,4 @@ examples/**
 **/.vscode-test.*
 
 bin/**
-dist/cli.js
 dist/*.tgz

@@ -138,7 +138,8 @@ View and edit device names, addresses, enabled states, and tags from `devices.js
 
 ### Terminal CLI (optional)
 
-To use TaskHub from a terminal or an MCP client without VS Code, download `taskhub-cli-<version>.tgz` from the same
+To connect an MCP client only, run **TaskHub: Copy MCP Configuration** in the installed extension and paste the result.
+To use the `taskhub` command in a terminal, or on a PC without VS Code, download `taskhub-cli-<version>.tgz` from the same
 [Releases](https://github.com/MunseopLim/TaskHub/releases) page. It requires Node.js 22 or later and npm, and installs
 without contacting a package registry. For the install command, MCP client configuration, and per-command usage, see
 [Standalone CLI (Korean)](docs/features.md#standalone-cli).

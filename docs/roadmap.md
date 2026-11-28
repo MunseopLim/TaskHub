@@ -69,20 +69,14 @@ CLI의 `writeFile`은 파일을 만들지만 로그에 결과 경로를 남기�
 출력에 따라 정해지는 값은 `실행 시 결정`으로 표시합니다. 검증 결과는 문제의 태스크 ID와 입력 조건을 알려 주고
 민감 입력값은 표시하지 않습니다. [현재 CLI 명령](features.md#standalone-cli)
 
-### 후속 후보 — 설치된 확장으로 MCP 사용
+### 후속 확인 — 설치된 확장으로 MCP 사용
 
-현재 MCP를 쓰려면 VSIX와 별도로 `taskhub-cli-<버전>.tgz`와 Node.js 22 이상을 설치해야 합니다. VSIX는
-CLI 파일(`bin/`, `dist/cli.js`)을 빼고 배포합니다. [배포 제외 목록](../.vscodeignore) · [Stdio MCP](features.md#stdio-mcp)
+0.9.6에서 VSIX에 CLI를 넣고 **MCP 설정 복사** 명령을 제공했습니다. [설치된 확장으로 사용](features.md#설치된-확장으로-사용)
+자동 테스트는 VS Code에 내장된 Node로 런처와 배포 CLI의 stdio MCP를 실행해 확인합니다. 다음 확인이 남아 있습니다.
 
-- VSIX에 CLI를 함께 넣고 **MCP 설정 복사** 명령을 제공합니다. 이 명령은 VS Code에 들어 있는 Node로 CLI의
-  `mcp`를 실행하는 클라이언트 설정과 `claude mcp add`·`codex mcp add` 명령을 만듭니다. 워크스페이스는 현재
-  폴더로 채우고 `--trust`는 넣지 않습니다. 실행 허용은 지금처럼 운영자가 시작 인자로 정합니다.
-- 확장을 업데이트하면 설치 경로가 바뀌므로, 사용자가 명령을 실행할 때만 최신 확장을 찾아 실행하는 고정 런처를
-  만듭니다. 런처의 위치와 내용은 만들기 전에 보여 주고, 다른 클라이언트 설정 파일은 직접 고치지 않습니다.
-- VS Code에 들어 있는 Node가 22 미만이면 명령에서 이유와 필요한 VS Code 버전을 안내하고 기존 tgz 설치를 대신
-  권합니다. 기능과 제약은 지금 CLI와 같으며, VS Code가 꺼져 있어도 동작합니다.
 - 빈 VS Code 프로필에 VSIX만 설치한 상태에서 설정 복사 → MCP 클라이언트의 `list_actions`·`run_action` →
-  확장 업데이트 뒤 재실행을 macOS·Windows·Linux에서 확인합니다. VSIX 크기 증가도 함께 기록합니다.
+  확장 업데이트 뒤 재실행을 Windows·Linux에서 확인합니다. Windows는 VS Code 업데이트 뒤에도 실행 파일 위치가
+  유지되는지, PowerShell에서 붙여 넣은 `claude mcp add`·`codex mcp add`가 `--` 뒤 인자를 그대로 넘기는지 확인합니다.
 
 ## 우선순위
 
@@ -157,7 +151,7 @@ disassembly 웹뷰는 만들지 않습니다.
   CLI가 거부하는 VS Code 전용 단계와 History 기록까지 지원할 수 있습니다. 대신 VS Code가 켜져 있을 때만
   동작하고, 여러 창 사이의 요청 전달과 로컬 접속 인증을 새로 설계해야 합니다. VS Code의 MCP 서버 등록 API는
   VS Code 안의 채팅에만 쓰여 외부 MCP 클라이언트에는 도움이 되지 않습니다. VS Code 전용 단계를 MCP로 실행해야
-  하는 실제 요청이 확인되면 [설치된 확장으로 MCP 사용](#후속-후보--설치된-확장으로-mcp-사용) 이후에 검토합니다.
+  하는 실제 요청이 확인되면 [설치된 확장으로 사용](features.md#설치된-확장으로-사용)하는 방식과 비교해 검토합니다.
 
 ## 범위 밖
 

@@ -13605,6 +13605,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         showHexConverter(context);
     }));
 
+    context.subscriptions.push(vscode.commands.registerCommand('taskhub.copyMcpConfiguration', async () => {
+        await (require('./mcpSetup') as typeof import('./mcpSetup')).copyMcpConfiguration(context);
+    }));
+
     context.subscriptions.push(vscode.commands.registerCommand('taskhub.openHexFromClipboard', async () => {
         await (require('./hexViewer') as typeof import('./hexViewer')).openHexFromClipboard(context);
     }));

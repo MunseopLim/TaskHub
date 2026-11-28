@@ -75,6 +75,16 @@
 | ID | 제목 | 핵심 검증 |
 | --- | --- | --- |
 | IT-308 | 배포 번들 호환성 | 실제 활성화·핵심 명령 등록·예제 문서 열기 |
+| IT-318 | MCP 설정 복사의 Node 하한 | 실제 Node 16 호스트에서 필요한 VS Code 버전·tgz 대안 안내, 폴더·형식 선택과 클립보드 변경 없음 |
+
+### 설치된 확장으로 MCP 사용
+
+파일: [mcpSetup.test.ts](../src/test/mcpSetup.test.ts)
+
+| ID | 제목 | 핵심 검증 |
+| --- | --- | --- |
+| IT-316 | 내장 Node로 stdio MCP 시작 | VS Code 실행 파일 + `ELECTRON_RUN_AS_NODE`로 런처가 배포 CLI를 불러 initialize·`list_actions` 응답만 출력 |
+| IT-317 | MCP 설정 복사 명령 | 런처 위치 확인 후 생성·읽기 전용 내용 보기, 같은 내용은 재확인 없음, 네 형식이 같은 서버를 복사, 거절·취소 시 파일·클립보드 유지, 복사한 명령으로 CLI 실행 |
 
 ### 열려 있는 파일 즐겨찾기 등록 방식
 파일: [src/test/viewProviderIntegration.test.ts](../src/test/viewProviderIntegration.test.ts)

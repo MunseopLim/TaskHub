@@ -100,6 +100,7 @@ TaskHub/
 │   ├── linkerScriptParser.ts          # GNU/ARM 링커 스크립트 파서
 │   ├── armLinkListParser.ts           # ARM Linker Listing 파서 (armlink --list)
 │   ├── memoryMapViewer.ts             # Memory Map WebView 시각화
+│   ├── mcpSetup.ts                    # MCP 설정 복사: 내장 Node로 확장의 CLI를 실행하는 고정 런처·클라이언트 설정
 │   └── test/                          # Mocha + Node.js assert 테스트 (모듈별 *.test.ts)
 ├── schema/
 │   ├── actions.schema.json       # actions.json 스키마 및 검증
@@ -135,6 +136,7 @@ TaskHub/
 - `dist/dialogMemory.js`: 초기 호스트와 기능 번들이 함께 사용하는 상태 모듈. 따로 복제하면 마지막 파일 열기 위치가 분리되므로 모든 번들이 같은 파일을 참조한다.
 - `dist/actionsValidator.js`: 현재 `schema/actions.schema.json`에서 Ajv standalone으로 빌드한 검증기. 런타임에는 스키마 컴파일러가 필요 없다.
 - `dist/regexWorker.js`: esbuild, CJS, Node 타깃. 사용자 정규식 worker (`src/regexWorker.ts`)
+- `dist/cli.js`: Standalone CLI·stdio MCP 번들. CLI 배포 파일과 VSIX에 함께 들어간다. VSIX에서는 [mcpSetup.ts](../src/mcpSetup.ts)가 `globalStorage`에 만든 고정 런처가 이 번들을 불러온다. 런처는 확장 폴더 이름(`publisher.name-버전[-플랫폼]`)과 `.obsolete`로 설치본을 고른다. 동작은 [설치된 확장으로 사용](features.md#설치된-확장으로-사용) 참고.
 - `dist/fileAnalysisWorker.js`: 대용량 HEX/SREC·ELF·ARM Listing 파싱 worker. 뷰어는 파일을 비동기로 읽고 512KB 이상 버퍼의 파싱을 worker에서 실행한다. HEX 페이지 저장소의 메서드는 결과 수신 뒤 복원하며 Listing의 빈 입력도 worker에서 판정한다. 고정된 실행 시간 제한 없이 완료·오류·worker 종료를 기다린다. 새 열기에 밀린 분석은 별도 결과로 구분해 Refresh 실패나 과거 파일 오류를 알리지 않는다.
 - `dist/jsonEditorWebview.js`: esbuild, IIFE, 브라우저 타깃. JSON Editor webview 의 순수 로직 번들 (아래 참조)
 - `out/`: tsc 컴파일 (테스트용). `out/build/*.meta.json`은 각 번들에 실제 포함된 패키지를 확인하는 esbuild 메타데이터다. 생성 검증기의 Ajv 도우미와 전이 의존성도 `npm audit --omit=dev` 범위에 들어가는지 검사하며 배포에는 포함하지 않는다.

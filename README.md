@@ -138,7 +138,8 @@ ARM Linker Listing의 Flash·RAM 사용량을 살펴보고, 영역을 펼쳐 섹
 
 ### 터미널용 CLI (선택)
 
-VS Code 없이 터미널이나 MCP 클라이언트에서 쓰려면 같은 [Releases](https://github.com/MunseopLim/TaskHub/releases)의
+MCP 클라이언트만 연결하려면 설치한 확장에서 **TaskHub: MCP 설정 복사**를 실행해 설정을 붙여 넣으면 됩니다.
+터미널에서 `taskhub` 명령으로 쓰거나 VS Code가 없는 PC에서 쓰려면 같은 [Releases](https://github.com/MunseopLim/TaskHub/releases)의
 `taskhub-cli-<버전>.tgz`를 받아 설치합니다. Node.js 22 이상과 npm이 필요하며 레지스트리에 접속하지 않고 설치할 수
 있습니다. 설치 명령, MCP 클라이언트 설정, 명령별 사용법은 [Standalone CLI](docs/features.md#standalone-cli)를 참고하세요.
 

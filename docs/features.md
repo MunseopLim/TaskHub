@@ -1856,7 +1856,8 @@ print(f"{os.environ['TASKHUB_SCHEDULE_NAME']} @ {os.environ['TASKHUB_SCHEDULED_A
 ## Standalone CLI
 
 기존 VS Code 사용자는 같은 VSIX를 설치하고 Actions 패널과 기존 설정을 계속 사용한다.
-터미널과 AI 클라이언트용 배포 파일은 `taskhub-cli-<버전>.tgz`다. Node.js 22 이상과 npm이
+VSIX에도 같은 CLI가 들어 있어, MCP 클라이언트에서는 별도 설치 없이 [설치된 확장으로 사용](#설치된-확장으로-사용)할 수 있다.
+터미널용 `taskhub` 명령과 VS Code가 없는 PC에는 배포 파일 `taskhub-cli-<버전>.tgz`를 사용한다. Node.js 22 이상과 npm이
 설치된 PC에 이 파일을 복사하면 사내 레지스트리나 IDE 없이 설치할 수 있다.
 
 ```sh
@@ -1912,6 +1913,27 @@ PowerShell에서는 `'{"slot":"array"}' | node bin/taskhub.cjs run demo.quickPic
 `--json`은 성공·실패 결과를 표준 출력에 JSON 한 건으로 쓴다. `doctor`는 원본 파일 전체를 진단한다. `doctor ACTION`은 그 액션 정의 안의 진단과 독립 실행 제약을 함께 확인하며, 위치는 액션을 정의한 원본 파일의 줄·열이다. 파일에 스키마 오류가 있어 액션을 읽을 수 없으면 파일 전체 진단을 표시한다.
 
 ### Stdio MCP
+
+#### 설치된 확장으로 사용
+
+명령 팔레트의 **TaskHub: MCP 설정 복사**를 실행하면 VS Code에 들어 있는 Node로 확장의 CLI를 실행하는 MCP 서버 설정을 클립보드에 복사한다. Node.js와 tgz를 따로 설치하지 않아도 되며, VS Code가 꺼져 있어도 MCP 클라이언트가 서버를 시작할 수 있다. 기능과 제약은 아래 tgz 설치본과 같다.
+
+1. 여러 폴더를 연 워크스페이스에서는 MCP 서버가 사용할 폴더를 고른다. 이 폴더가 `--workspace`가 되고, 서버 이름은 폴더 이름으로 만든 `taskhub-<폴더>`다(영문·숫자가 없는 폴더 이름이면 `taskhub`). 여러 프로젝트를 같은 클라이언트에 등록해도 이름이 겹치지 않는다.
+2. 복사할 형식을 고른다.
+   - **MCP 클라이언트 설정 (JSON)**: Claude Desktop·Cursor 등이 쓰는 `mcpServers` 형식. 설정 파일의 `mcpServers` 안에 항목을 넣는다.
+   - **VS Code 설정 (mcp.json)**: `.vscode/mcp.json`의 `servers` 형식.
+   - **Claude Code 등록 명령**(`claude mcp add`)·**Codex CLI 등록 명령**(`codex mcp add`): 터미널에서 실행한다. Claude Code는 기본적으로 명령을 실행한 폴더에 서버를 등록하므로 프로젝트 폴더에서 실행한다. Windows에서는 PowerShell, 그 외에서는 POSIX 셸에 맞게 인용하며, PowerShell용 명령은 npm이 설치한 스크립트 래퍼에도 `--`가 전달되도록 `'--'`로 쓴다.
+3. 처음 실행하면 고정 런처 `taskhub-mcp.cjs`를 확장의 전역 저장소 폴더에 만든다. 만들기 전에 위치를 보여 주고 **내용 보기**로 전체 내용을 읽기 전용 편집기에서 확인할 수 있다. 이미 있는 런처의 내용이 다르면 **변경 내용 보기**로 비교한 뒤 바꿀지 고른다. 거절하거나 중간에 취소하면 아무것도 복사하지 않는다.
+
+복사한 설정은 VS Code 실행 파일을 `ELECTRON_RUN_AS_NODE=1` 환경변수와 함께 실행하고, 런처는 확장 폴더에서 설치된 가장 높은 버전의 TaskHub CLI를 찾아 시작한다. 확장을 업데이트해도 설정을 다시 복사할 필요가 없다. 런처는 이 환경변수를 지운 뒤 CLI를 실행하므로 액션이 실행하는 프로그램에는 전달되지 않는다. TaskHub를 제거하면 서버가 시작되지 않으므로 클라이언트 설정에서도 지운다.
+
+- 설정에는 `--trust`를 넣지 않는다. `run_action`을 허용하려면 운영자가 JSON의 `args` 배열 끝이나 등록 명령 끝에 `--trust`를 추가한다.
+- TaskHub는 MCP 클라이언트의 설정 파일을 직접 고치지 않는다.
+- VS Code를 다른 위치로 옮기거나 다시 설치해 실행 파일 위치가 바뀌면 명령을 다시 실행한다. Linux Snap 설치본은 업데이트 뒤에도 남는 `/snap/<이름>/current/` 경로를 사용한다.
+- 원격 창(SSH·WSL·컨테이너)에서 복사한 설정은 원격 호스트의 경로를 담으므로 원격 호스트에서 실행하는 MCP 클라이언트(예: 원격 창의 터미널에서 실행한 Claude Code)에서만 동작한다. 원격 서버의 실행 파일 위치는 VS Code 업데이트 때 바뀌므로 업데이트 후 다시 복사한다.
+- VS Code에 들어 있는 Node가 22 미만이면(VS Code 1.101 미만) 이유를 알리고 설정을 만들지 않는다. 이때는 VS Code를 업데이트하거나 아래 tgz를 설치해 사용한다.
+
+#### tgz로 설치한 CLI 사용
 
 MCP 클라이언트의 로컬 서버 설정 예시다. `command`에는 실제 설치된 실행 파일을 지정한다. Windows에서 클라이언트가 npm의 명령 래퍼를 실행할 수 없으면 `command`를 Node 실행 파일의 절대 경로로 하고 설치된 `taskhub-cli/bin/taskhub.cjs`의 절대 경로를 첫 인자로 추가한다.
 
