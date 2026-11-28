@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
+const { buildNotices } = require('./third-party-notices.cjs');
 const root = path.resolve(__dirname, '..');
 const dist = path.join(root, 'dist');
 const pkg = require('../package.json');
@@ -13,23 +14,11 @@ try {
     fs.mkdirSync(path.join(stage, 'bin'));
     fs.copyFileSync(path.join(root, 'bin', 'taskhub.cjs'), path.join(stage, 'bin', 'taskhub.cjs'));
     fs.copyFileSync(path.join(root, 'LICENSE'), path.join(stage, 'LICENSE'));
-    const packages = new Set();
     for (const name of bundles) {
         fs.copyFileSync(path.join(dist, name + '.js'), path.join(stage, 'dist', name + '.js'));
-        const meta = require(path.join(root, 'out', 'build', name + '.meta.json'));
-        for (const input of Object.keys(meta.inputs)) {
-            const match = /^(.*node_modules\/((?:@[^/]+\/)?[^/]+))\//.exec(input);
-            if (match) { packages.add(match[1]); }
-        }
     }
-    const notices = Array.from(packages).sort().map(location => {
-        const folder = path.join(root, location);
-        const license = fs.readdirSync(folder).find(name => /^licen[sc]e(?:\.\w+)?$/i.test(name));
-        if (!license) { throw new Error('Missing bundled license in ' + location); }
-        const { name, version } = require(path.join(folder, 'package.json'));
-        return name + ' ' + version + '\n' + fs.readFileSync(path.join(folder, license), 'utf8');
-    });
-    fs.writeFileSync(path.join(stage, 'THIRD-PARTY-NOTICES.txt'), notices.join('\n\n'));
+    const metafiles = bundles.map(name => require(path.join(root, 'out', 'build', name + '.meta.json')));
+    fs.writeFileSync(path.join(stage, 'THIRD-PARTY-NOTICES.txt'), buildNotices(root, metafiles));
     const features = fs.readFileSync(path.join(root, 'docs', 'features.md'), 'utf8');
     const guide = features.match(/^## Standalone CLI\n([\s\S]*?)(?=^## |(?![\s\S]))/m);
     if (!guide) { throw new Error('Missing Standalone CLI usage guide'); }

@@ -208,11 +208,17 @@ npm exec --no -- vsce package # TaskHub-<version>.vsix 생성
 
 생성된 `.vsix` 파일은 VS Code `Extensions: Install from VSIX...` 명령으로 설치해 실제 설치 환경과 동일하게 검증할 수 있습니다.
 
-`.vscodeignore`는 에이전트/개발 설정을 패키지에서 제외합니다. 문서 스크린샷은 저용량 WebP로
-압축해 영문 README와 함께 동봉하며, 실행 번들·스키마·내장 예제·아이콘과 업데이트 안내에서 여는
-Markdown 문서도 유지합니다. 문서에서 연결하는 `CONTRIBUTING.md`는 `vsce`의 기본 제외를
-`!CONTRIBUTING.md`로 해제해 포함합니다. `vsce`는 기본 README의 이미지와 영문 문서 링크를 GitHub URL로
-변환합니다. 제외 규칙이나 이미지 형식을 바꾸면 실제 VSIX의 파일 목록과 README 링크를 확인하세요.
+`.vscodeignore`는 허용 목록입니다. 모든 파일을 제외한 뒤 `!`로 파일 이름을 지정한 것만 VSIX에 넣으므로,
+루트나 `dist/`·`media/`·`docs/`에 생긴 로그·메모·백업·임시 번들은 따로 적지 않아도 빠집니다. 넣는 파일은
+매니페스트(`package.json`, `package.nls*.json`), README 두 벌, `CHANGELOG.md`, `LICENSE`, 실행 번들, 매니페스트와
+코드가 확장 폴더에서 읽는 스키마·내장 예제·아이콘·프리셋, 업데이트 안내와 README가 연결하는 Markdown 문서와
+저용량 WebP 스크린샷, 문서에서 연결하는 `CONTRIBUTING.md`입니다. 번들·런타임 파일을 추가하거나 README에
+스크린샷을 새로 걸면 `.vscodeignore`에도 적으세요.
+`node esbuild.js`(watch 빌드 제외)는 빌드한 모든 번들이 포함한 npm 패키지의 라이선스를 모아
+`dist/THIRD-PARTY-NOTICES.txt`를 만들고, 이 파일도 VSIX에 들어갑니다. 라이선스 파일이 없는 패키지가 번들에
+들어가면 빌드가 실패합니다.
+`vsce`는 기본 README의 이미지와 영문 문서 링크를 GitHub URL로 변환합니다. 포함 규칙이나 이미지 형식을 바꾸면
+실제 VSIX의 파일 목록과 README 링크를 확인하세요. 파일 목록은 `src/test/vsixPackaging.test.ts`가 검사합니다.
 
 스크린샷 갱신 시 `cwebp`로 원본 해상도와 ICC 프로필을 유지합니다. PNG는
 `cwebp -lossless -exact -q 100 -m 6 -metadata icc input.png -o output.webp`, JPEG는

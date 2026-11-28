@@ -1,0 +1,151 @@
+import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { BUNDLED_PRESET_FILES } from '../extension';
+
+const extensionRoot = path.resolve(__dirname, '../..');
+
+// `PackageManager.None` (a numeric enum, not the string 'none') skips `npm list`; the default, which is what
+// `vsce package` does, lists the dependencies installed under `cwd`.
+const { listFiles, PackageManager } = require('@vscode/vsce') as {
+    listFiles(options: { cwd: string; packageManager?: number }): Promise<string[]>;
+    PackageManager: { None: number };
+};
+const { bundledPackages, buildNotices } = require(path.join(extensionRoot, 'scripts', 'third-party-notices.cjs')) as {
+    bundledPackages(metafiles: unknown[]): string[];
+    buildNotices(root: string, metafiles: unknown[]): string;
+};
+
+async function packaged(cwd: string, packageManager?: number): Promise<string[]> {
+    return (await listFiles({ cwd, packageManager })).map(file => file.replace(/\\/g, '/')).sort();
+}
+
+function write(root: string, file: string, content = 'x'): void {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), content);
+}
+
+/** Every extension-relative path the manifest points at: icons, view icons and JSON validation schemas. */
+function manifestPaths(value: unknown, key = ''): string[] {
+    if (Array.isArray(value)) { return value.flatMap(item => manifestPaths(item)); }
+    if (typeof value === 'string') {
+        return (key === 'icon' || key === 'url') && !/^(https?:|\$\()/.test(value) ? [path.posix.normalize(value)] : [];
+    }
+    if (value && typeof value === 'object') {
+        return Object.entries(value).flatMap(([name, item]) => manifestPaths(item, name === 'light' || name === 'dark' ? key : name));
+    }
+    return [];
+}
+
+function metafile(...inputs: string[]): unknown {
+    return { inputs: Object.fromEntries(inputs.map(input => [input, {}])), outputs: {} };
+}
+
+suite('VSIX 패키지 구성', () => {
+    let temp: string;
+    setup(() => { temp = fs.mkdtempSync(path.join(os.tmpdir(), 'taskhub-vsix-')); });
+    teardown(() => { fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5 }); });
+
+    test('허용 목록에 든 실행·문서 파일만 넣고 루트의 로그·메모와 개발 산출물은 빼낸다', async function () {
+        this.timeout(60_000);
+        fs.copyFileSync(path.join(extensionRoot, '.vscodeignore'), path.join(temp, '.vscodeignore'));
+        fs.copyFileSync(path.join(extensionRoot, 'package.json'), path.join(temp, 'package.json'));
+        const shipped = ['package.nls.json', 'package.nls.ko.json', 'README.md', 'README.en.md', 'CHANGELOG.md',
+            'CONTRIBUTING.md', 'LICENSE', 'dist/extension.js', 'dist/cli.js', 'dist/THIRD-PARTY-NOTICES.txt',
+            'schema/actions.schema.json', 'media/actions.json', 'media/h_icon.png', 'media/h_icon.svg',
+            'presets/preset-example.json', 'docs/features.md', 'docs/images/hex-viewer.webp'];
+        const stray = ['zz-broken.log', 'notes.md', 'TaskHub_Design.md', '.env', '.DS_Store', 'media/.DS_Store',
+            'dist/extension.js.map', 'dist/taskhub-cli-1.0.0.tgz', 'bin/taskhub.cjs', 'schema/.vscode/settings.json',
+            'presets/preset-mine.json', 'docs/images/raw.png', 'src/extension.ts', 'out/test/a.js', 'scripts/build.cjs',
+            'examples/README.md', 'node_modules/ajv/package.json', 'taskhub-1.0.0.vsix', 'CLAUDE.md', 'AGENTS.md',
+            // Leftovers inside the shipped folders: temporary bundles, backups, drafts.
+            'dist/temporary-review.js', 'dist/extension.old.js', 'media/customer-actions.backup.json', 'media/new_icon.svg',
+            'docs/local-draft.md', 'docs/images/draft.webp', 'schema/old.schema.json', 'presets/preset-example.json.bak'];
+        for (const file of [...shipped, ...stray]) { write(temp, file); }
+        assert.deepStrictEqual(await packaged(temp, PackageManager.None), ['package.json', ...shipped].sort());
+    });
+
+    test('실제 패키지의 번들·런타임 파일·문서 이미지는 빌드 출력, 매니페스트·코드의 참조, 문서 링크와 정확히 같다', async function () {
+        this.timeout(60_000);
+        const files = await packaged(extensionRoot);
+        const inFolder = (folder: string) => files.filter(file => file.startsWith(folder + '/')).sort();
+
+        // Every bundle esbuild.js writes, and nothing else from dist/.
+        const metaDir = path.join(extensionRoot, 'out', 'build');
+        const outputs = new Set(fs.readdirSync(metaDir).filter(name => name.endsWith('.meta.json'))
+            .flatMap(name => Object.keys((JSON.parse(fs.readFileSync(path.join(metaDir, name), 'utf8')) as { outputs: object }).outputs))
+            .filter(file => file.endsWith('.js')));
+        assert.ok(outputs.has('dist/extension.js') && outputs.has('dist/cli.js'), [...outputs].join(', '));
+        assert.deepStrictEqual(inFolder('dist'), [...outputs, 'dist/THIRD-PARTY-NOTICES.txt'].sort());
+
+        // Files the manifest and the code read from the installed extension folder, and nothing else.
+        const manifest = manifestPaths(JSON.parse(fs.readFileSync(path.join(extensionRoot, 'package.json'), 'utf8')));
+        assert.ok(manifest.includes('media/h_icon.png') && manifest.includes('schema/actions.schema.json'), manifest.join(', '));
+        const runtime = new Set([...manifest, ...[...BUNDLED_PRESET_FILES].map(file => 'presets/' + file),
+            'media/actions.json', 'media/actions_example.json', 'media/links_example.json', 'media/favorites_example.json']);
+        assert.deepStrictEqual([...inFolder('media'), ...inFolder('presets'), ...inFolder('schema')], [...runtime].sort());
+
+        // Documents and screenshots the shipped Markdown links to, and nothing else from docs/.
+        const markdown = files.filter(file => file.endsWith('.md'));
+        const linked = new Set<string>();
+        for (const file of markdown) {
+            const text = fs.readFileSync(path.join(extensionRoot, file), 'utf8');
+            for (const match of text.matchAll(/\]\(([^)\s#]+)(?:#[^)]*)?\)/g)) {
+                if (/^[a-z][a-z0-9+.-]*:/i.test(match[1])) { continue; }
+                const target = path.posix.normalize(path.posix.join(path.posix.dirname(file), decodeURI(match[1])));
+                if (target.startsWith('docs/')) { linked.add(target); }
+            }
+        }
+        assert.ok(linked.has('docs/images/hex-viewer.webp') && linked.has('docs/features.md'), [...linked].join(', '));
+        assert.deepStrictEqual(inFolder('docs'), [...linked].sort());
+
+        for (const file of ['CHANGELOG.md', 'LICENSE', 'package.nls.json', 'package.nls.ko.json']) {
+            assert.ok(files.includes(file), `${file} must ship in the VSIX`);
+        }
+        assert.deepStrictEqual(files.filter(file => /\.(map|tgz|log|vsix)$/.test(file)), []);
+    });
+
+    test('라이선스 고지는 빌드한 모든 번들이 실제로 포함한 npm 패키지를 빠짐없이 담는다', () => {
+        const metaDir = path.join(extensionRoot, 'out', 'build');
+        const metafiles = fs.readdirSync(metaDir).filter(name => name.endsWith('.meta.json'))
+            .map(name => JSON.parse(fs.readFileSync(path.join(metaDir, name), 'utf8')) as unknown);
+        const notices = fs.readFileSync(path.join(extensionRoot, 'dist', 'THIRD-PARTY-NOTICES.txt'), 'utf8');
+        const locations = bundledPackages(metafiles);
+        const headers = new Set(notices.split('\n'));
+        // Fixed points outside the shared regex: a scoped package, an extension-only one, and one nested under another package.
+        for (const name of ['@modelcontextprotocol/sdk', 'yauzl', 'signal-exit']) {
+            assert.ok([...headers].some(line => new RegExp(`^${name.replace(/[/.]/g, '\\$&')} \\d+\\.\\d+\\.\\d+$`).test(line)), `${name} needs a notice`);
+        }
+        assert.ok(locations.some(location => /node_modules\/proper-lockfile\/node_modules\/signal-exit$/.test(location)), locations.join(', '));
+        for (const location of locations) {
+            const { name, version } = JSON.parse(fs.readFileSync(path.join(extensionRoot, location, 'package.json'), 'utf8')) as { name: string; version: string };
+            assert.ok(headers.has(`${name} ${version}`), `${name} ${version} needs a notice`);
+        }
+    });
+
+    test('같은 패키지·버전은 한 번만, 버전이 다르면 각각 적고, 라이선스 파일이 없는 패키지는 빌드를 멈춘다', () => {
+        write(temp, 'node_modules/b/package.json', JSON.stringify({ name: 'b', version: '1.0.0' }));
+        write(temp, 'node_modules/b/LICENSE', 'B license');
+        write(temp, 'node_modules/@s/a/package.json', JSON.stringify({ name: '@s/a', version: '2.0.0' }));
+        write(temp, 'node_modules/@s/a/license.md', 'A license');
+        write(temp, 'node_modules/@s/a/node_modules/b/package.json', JSON.stringify({ name: 'b', version: '1.0.0' }));
+        write(temp, 'node_modules/@s/a/node_modules/b/LICENSE', 'B license');
+        const notices = buildNotices(temp, [
+            metafile('src/x.ts', 'node_modules/b/index.js', 'node_modules/@s/a/lib/a.js'),
+            metafile('node_modules/b/other.js', 'node_modules/@s/a/node_modules/b/index.js'),
+        ]);
+        assert.strictEqual(notices, '@s/a 2.0.0\nA license\n\nb 1.0.0\nB license');
+        write(temp, 'node_modules/d/node_modules/b/package.json', JSON.stringify({ name: 'b', version: '0.9.0' }));
+        write(temp, 'node_modules/d/node_modules/b/LICENCE.txt', 'Old B licence');
+        write(temp, 'node_modules/d/package.json', JSON.stringify({ name: 'd', version: '1.0.0' }));
+        write(temp, 'node_modules/d/license', 'D license');
+        // Inputs that are not package files (plugin namespaces, sources) add nothing.
+        assert.strictEqual(buildNotices(temp, [
+            metafile('schema:actions-validator', 'node_modules/d/node_modules/b/x.js', 'node_modules/d/i.js', 'node_modules/b/x.js'),
+            { inputs: {} },
+        ]), 'b 0.9.0\nOld B licence\n\nb 1.0.0\nB license\n\nd 1.0.0\nD license');
+        write(temp, 'node_modules/c/package.json', JSON.stringify({ name: 'c', version: '1.0.0' }));
+        assert.throws(() => buildNotices(temp, [metafile('node_modules/c/index.js')]), /Missing bundled license in node_modules\/c/);
+    });
+});

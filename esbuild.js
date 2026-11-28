@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Ajv = require('ajv');
 const standaloneCode = require('ajv/dist/standalone').default;
+const { buildNotices } = require('./scripts/third-party-notices.cjs');
 
 // dialogMemory도 한 벌만 쓴다. 기능 번들에 각각 넣으면 활성화에서 초기화한 기억과 분리된다.
 const featureModules = ['jsonEditor', 'memoryMapViewer', 'hexViewer', 'hexConverter', 'actionRunReport', 'dialogMemory'];
@@ -180,10 +181,18 @@ async function main() {
 	if (watch) {
 		await Promise.all(contexts.map(ctx => ctx.watch()));
 	} else {
-		await Promise.all(contexts.map(async ctx => {
-			await ctx.rebuild();
-			await ctx.dispose();
+		const results = await Promise.all(contexts.map(async ctx => {
+			try {
+				return await ctx.rebuild();
+			} finally {
+				await ctx.dispose();
+			}
 		}));
+		// The VSIX ships every bundle above, so its notices cover all of their inputs (scripts/package-cli.cjs does the CLI's own).
+		const notices = buildNotices(__dirname, results.map(result => result.metafile));
+		// The bundles do include npm packages, so an empty result means the metafile paths were not recognized.
+		if (!notices) { throw new Error('No bundled npm packages found for THIRD-PARTY-NOTICES.txt'); }
+		fs.writeFileSync(path.join(__dirname, 'dist', 'THIRD-PARTY-NOTICES.txt'), notices);
 	}
 }
 
