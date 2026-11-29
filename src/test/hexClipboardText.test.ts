@@ -64,6 +64,184 @@ suite('클립보드 텍스트를 바이트로 읽기', () => {
         assert.strictEqual(result.orderFixed, true, 'xxd의 묶음은 값이 아니라 적힌 바이트 순서다');
     });
 
+    test('xxd -e의 Little Endian 묶음은 ASCII 열로 알아보고 파일 순서의 바이트로 바꾼다', () => {
+        const file = '0800002001010008' + Buffer.from('TaskHub!ABCDEFGHxyz').toString('hex').toUpperCase();
+        // xxd -e: 4-byte groups as little-endian values; the short last group is right-aligned.
+        const groups4 = parseOk([
+            '00000000: 20000008 08000101 6b736154 21627548  ... ....TaskHub!',
+            '00000010: 44434241 48474645   7a7978           ABCDEFGHxyz',
+        ].join('\n'));
+        assert.strictEqual(groups4.format, 'xxdLittleEndian');
+        assert.strictEqual(groups4.orderFixed, true);
+        assert.strictEqual(hex(groups4.bytes), file);
+        assert.deepStrictEqual(groups4.tokenSizes, [4, 4, 4, 4, 4, 4, 3]);
+        // -e -g 2 and -e -g 8.
+        assert.strictEqual(hex(parseOk([
+            '00000000: 0008 2000 0101 0800 6154 6b73 7548 2162  ... ....TaskHub!',
+            '00000010: 4241 4443 4645 4847 7978   7a            ABCDEFGHxyz',
+        ].join('\n')).bytes), file);
+        assert.strictEqual(hex(parseOk([
+            '00000000: 0800010120000008 216275486b736154  ... ....TaskHub!',
+            '00000010: 4847464544434241           7a7978  ABCDEFGHxyz',
+        ].join('\n')).bytes), file);
+        // A plain xxd line of the same bytes stays as written.
+        const plain = parseOk('00000000: 0800 0020 0101 0008 5461 736b 4875 6221  ... ....TaskHub!');
+        assert.strictEqual(plain.format, 'xxd');
+        assert.strictEqual(plain.orderFixed, true);
+        assert.strictEqual(hex(plain.bytes), file.slice(0, 32));
+
+        // When the ASCII column cannot tell (all dots, or trimmed away), multi-byte groups ask for the order.
+        const unknown = parseOk('00000000: 00000102 00000304  ........');
+        assert.strictEqual(unknown.format, 'xxd');
+        assert.strictEqual(unknown.orderFixed, false);
+        assert.strictEqual(hex(unknown.bytes), '0000010200000304');
+        assert.strictEqual(parseOk('00000000: 0001 0203  ....').orderFixed, false);
+        // Single-byte groups (xxd -g 1) have no order to choose.
+        assert.strictEqual(parseOk('00000000: 01 02 03 04  ....').orderFixed, true);
+    });
+
+    test('xxd의 줄 끝 공백이 잘려도 xxd -e로 잘못 보지 않고, 다른 줄의 ASCII 열 칸으로 짧은 묶음을 살린다', () => {
+        // printf 'A ' | xxd, with the trailing space of the ASCII column trimmed: never guessed as xxd -e.
+        const trimmed = parseOk('00000000: 4120' + ' '.repeat(37) + 'A');
+        assert.strictEqual(trimmed.format, 'xxd');
+        assert.strictEqual(hex(trimmed.bytes), '4120');
+        assert.strictEqual(parseOk('00000000: 8020 8020' + ' '.repeat(32) + '. .').format, 'xxd');
+        // With a full line above, its ASCII column position settles a trimmed last line too.
+        const twoLines = parseOk([
+            '00000000: 5461 736b 4875 6221 4142 4344 4546 4748  TaskHub!ABCDEFGH',
+            '00000010: 4120                                     A',
+        ].join('\n'));
+        assert.strictEqual(twoLines.format, 'xxd');
+        assert.strictEqual(twoLines.orderFixed, true);
+        assert.strictEqual(hex(twoLines.bytes.subarray(16)), '4120');
+        // xxd -e: the right-aligned short group survives a trimmed ASCII column.
+        const eTrimmed = parseOk([
+            '00000000: 6b736154 21627548 44434241 48474645  TaskHub!ABCDEFGH',
+            '00000010: 41000080       20                    ...A',
+        ].join('\n'));
+        assert.strictEqual(eTrimmed.format, 'xxdLittleEndian');
+        assert.strictEqual(hex(eTrimmed.bytes.subarray(16)), '8000004120');
+    });
+
+    test('xxd의 줄마다 판정이 엇갈리면 묻고, xxd -e -g 16과 xxd -a -e의 반복 줄도 파일 순서로 읽는다', () => {
+        const mixed = parseOk([
+            '00000000: 5461 736b 4875 6221 4142 4344 4546 4748  TaskHub!ABCDEFGH',
+            '00000010: 6154 6b73 7548 2162 4241 4443 4645 4847  TaskHub!ABCDEFGH',
+        ].join('\n'));
+        assert.strictEqual(mixed.format, 'xxd');
+        assert.strictEqual(mixed.orderFixed, false);
+
+        const g16 = parseOk('00000000: 4847464544434241216275486b736154  TaskHub!ABCDEFGH');
+        assert.strictEqual(g16.format, 'xxdLittleEndian');
+        assert.strictEqual(Buffer.from(g16.bytes).toString('latin1'), 'TaskHub!ABCDEFGH');
+
+        // xxd -a -e output, fixed here so systems without xxd (Windows CI) check it too.
+        const repeated = parseOk([
+            '00000000: 41414141 41414141 6b736154 00627548  AAAAAAAATaskHub.',
+            '00000010: 00000000 00000000 00000000 00000000  ................',
+            '*',
+            '00000040: 00000000 03020100                    ........',
+        ].join('\n'));
+        assert.strictEqual(repeated.format, 'xxdLittleEndian');
+        assert.strictEqual(hex(repeated.bytes),
+            '41'.repeat(8) + Buffer.from('TaskHub').toString('hex').toUpperCase() + '00' + '00'.repeat(48) + '0000000000010203');
+    });
+
+    test('dump의 ASCII 열에 나온 중괄호·주석·| 기호는 C 배열이나 다른 dump 형식으로 오인하지 않는다', () => {
+        const braces = parseOk([
+            '00000000: 7b30 7820 2f2a 2a2f 7d2f 2f41 4142 4344  {0x /**/}//AABCD',
+            '00000010: 0102                                     ..',
+        ].join('\n'));
+        assert.strictEqual(braces.format, 'xxd');
+        assert.strictEqual(hex(braces.bytes), '7B3078202F2A2A2F7D2F2F41414243440102');
+        const pipes = parseOk('00000000: 2020 7c41 7c41 4142 4344 4546 4748 494a  ""|A|AABCDEFGHIJ'.replace('""', '  '));
+        assert.strictEqual(pipes.format, 'xxd');
+        assert.strictEqual(pipes.bytes.length, 16);
+        const hexdump = parseOk('00000000  7b 7d 2f 2a 2a 2f 2f 2f  41 42 43 44 45 46 47 48  |{}/**///ABCDEFGH|\n00000010');
+        assert.strictEqual(hexdump.format, 'hexdump');
+        assert.strictEqual(Buffer.from(hexdump.bytes).toString('latin1'), '{}/**///ABCDEFGH');
+    });
+
+    test('ASCII 열 끝이 잘린 한 줄 xxd -e도 오른쪽으로 맞춘 짧은 묶음을 잃지 않는다', () => {
+        // printf 'AB' | xxd -e: the only group is right-aligned after the colon.
+        const single = parseOk('00000000:     4241                             AB');
+        assert.strictEqual(single.format, 'xxdLittleEndian');
+        assert.strictEqual(hex(single.bytes), '4142');
+        // Trailing spaces trimmed from every line, so no ASCII column position is known.
+        const trimmed = parseOk('00000000: 20207e41 20004100 7e800080     2020  A~  .A. ...~');
+        assert.strictEqual(trimmed.bytes.length, 14);
+        assert.strictEqual(hex(trimmed.bytes.subarray(12)), '2020');
+        // Every byte a space: the whole ASCII column was trimmed.
+        assert.strictEqual(parseOk('00000000: 20202020       20').bytes.length, 5);
+    });
+
+    test('리뷰 재현: 같은 글자가 되는 xxd -e와 xxd -g4는 순서를 묻고, ASCII 열의 {ab}는 C 배열로 읽지 않는다', () => {
+        // xxd -e of 01 02 03 04 and xxd -g4 of 04 03 02 01 print the same text, so neither order may be assumed.
+        const same = '00000000: 04030201                             ....';
+        const ambiguous = parseOk(same);
+        assert.strictEqual(ambiguous.format, 'xxd');
+        assert.strictEqual(ambiguous.orderFixed, false);
+        assert.strictEqual(hex(ambiguous.bytes), '04030201');
+        assert.strictEqual(hex(toLittleEndianTokens(ambiguous.bytes, ambiguous.tokenSizes)), '01020304');
+        // A 4-byte file `{ab}`: its ASCII column must not turn the dump into a C array.
+        const xxdBraces = '00000000: 7b61 627d                                {ab}';
+        const hexdumpBraces = '00000000  7b 61 62 7d                                       |{ab}|\n00000004';
+        assert.deepStrictEqual([parseOk(xxdBraces).format, hex(parseOk(xxdBraces).bytes)], ['xxd', '7B61627D']);
+        assert.deepStrictEqual([parseOk(hexdumpBraces).format, hex(parseOk(hexdumpBraces).bytes)], ['hexdump', '7B61627D']);
+
+        // The same with the installed tools, so the fixed strings above stay faithful to them.
+        const run = (tool: string, args: string[], input: Buffer) => {
+            const result = spawnSync(tool, args, { input, encoding: 'utf8' });
+            return result.error || result.status !== 0 ? undefined : result.stdout;
+        };
+        const fromE = run('xxd', ['-e'], Buffer.from([1, 2, 3, 4]));
+        const fromG4 = run('xxd', ['-g4'], Buffer.from([4, 3, 2, 1]));
+        if (fromE !== undefined && fromG4 !== undefined) {
+            assert.strictEqual(fromE, fromG4);
+            assert.strictEqual(fromE.trimEnd(), same);
+            assert.strictEqual(parseOk(fromE).orderFixed, false);
+        }
+        const xxdReal = run('xxd', [], Buffer.from('{ab}'));
+        if (xxdReal !== undefined) { assert.strictEqual(hex(parseOk(xxdReal).bytes), '7B61627D'); }
+        const hexdumpReal = run('hexdump', ['-C'], Buffer.from('{ab}'));
+        if (hexdumpReal !== undefined) { assert.strictEqual(hex(parseOk(hexdumpReal).bytes), '7B61627D'); }
+    });
+
+    test('C 배열의 블록 주석 안에 있는 주소 모양의 줄은 dump로 보지 않고, 칸이 어긋난 xxd 줄은 순서 판정에 쓰지 않는다', () => {
+        const header = parseOk('/*\n   0010: header table\n */\nconst uint8_t a[] = { 0x01, 0x02 };');
+        assert.deepStrictEqual([header.format, hex(header.bytes)], ['cArray', '0102']);
+        const layout = parseOk('/* layout\n0x0800: vector table\n*/\nuint8_t a[] = { 0xde, 0xad };');
+        assert.deepStrictEqual([layout.format, hex(layout.bytes)], ['cArray', 'DEAD']);
+        // A dump that really has /* … */ in its ASCII column still reads as a dump.
+        const commented = parseOk([
+            '00000000: 2f2a 4142 4344 4546 4748 494a 4b4c 4d4e  /*ABCDEFGHIJKLMN',
+            '00000010: 2a2f 0102                                */..',
+        ].join('\n'));
+        assert.deepStrictEqual([commented.format, hex(commented.bytes)],
+            ['xxd', '2F2A4142434445464748494A4B4C4D4E2A2F0102']);
+        // A line shifted by one column against the others: ` A` matches the reversed `41 20` only by accident.
+        const shifted = parseOk([
+            '00000000: 5461 736b 4875 6221 4142 4344 4546 4748  TaskHub!ABCDEFGH',
+            '00000010: 4120                                      A',
+        ].join('\n'));
+        assert.strictEqual(shifted.format, 'xxd');
+        assert.strictEqual(hex(shifted.bytes.subarray(16)), '4120');
+    });
+
+    test('아주 긴 xxd 한 줄도 길이에 비례하는 시간에 읽는다', function () {
+        this.timeout(10_000);
+        const started = Date.now();
+        const result = parseHexClipboardText('00000000: ' + '00  '.repeat(200_000) + 'x', 1024 * 1024);
+        const elapsed = Date.now() - started;
+        assert.ok(elapsed < 1500, `took ${elapsed} ms: ${JSON.stringify(result).slice(0, 100)}`);
+        // Many xxd-width lines that never show an ASCII column position: the trimmed-column fallback stays bounded.
+        const line = '00000000: ' + '00 00  '.repeat(570) + 'x';
+        const many = Array.from({ length: Math.floor(8 * 1024 * 1024 / line.length) }, () => line).join('\n');
+        const manyStarted = Date.now();
+        parseHexClipboardText(many, 1024 * 1024);
+        assert.ok(Date.now() - manyStarted < 3000, `took ${Date.now() - manyStarted} ms`);
+    });
+
     test('hexdump -C는 가운데 두 칸 공백을 지나 읽고, ASCII 열과 주소만 있는 마지막 줄은 건너뛴다', () => {
         const result = parseOk([
             '00000000  08 00 00 20 01 01 00 08  01 02 00 08 01 03 00 08  |... ............|',
@@ -95,7 +273,8 @@ suite('클립보드 텍스트를 바이트로 읽기', () => {
             '00000030: 0000 0000 0000 0000 0000 0000 0000 cafe  ................',
         ].join('\n'));
         assert.strictEqual(hex(xxd.bytes), '00'.repeat(62) + 'CAFE');
-        assert.strictEqual(xxd.orderFixed, true);
+        // An all-dot ASCII column cannot tell plain xxd from xxd -e -g 2, so the order is asked.
+        assert.strictEqual(xxd.orderFixed, false);
         // 16-digit addresses (xxd -o) exceed Number precision; the skipped row count must still be exact.
         const high = parseOk([
             'ffffffff80000000: 4142 4344 4546 4748 494a 4b4c 4d4e 4f50  ABCDEFGHIJKLMNOP',
@@ -110,11 +289,15 @@ suite('클립보드 텍스트를 바이트로 읽기', () => {
 
         // The tools themselves, where installed (macOS, most Linux): compare with the bytes they were given.
         const input = Buffer.concat([Buffer.alloc(40, 0x41), Buffer.from('TaskHub'), Buffer.alloc(70), Buffer.from([1, 2, 3])]);
-        for (const [tool, args] of [['hexdump', ['-C']], ['xxd', ['-a']]] as const) {
+        for (const [tool, args] of [['hexdump', ['-C']], ['xxd', ['-a']], ['xxd', ['-a', '-e']], ['xxd', ['-a', '-e', '-g', '2']],
+            ['xxd', ['-a', '-e', '-g', '8']]] as const) {
             const run = spawnSync(tool, [...args], { input, encoding: 'utf8' });
             if (run.error || run.status !== 0) { continue; }
-            assert.ok(run.stdout.includes('\n*\n'), `${tool} collapsed a run:\n${run.stdout}`);
-            assert.strictEqual(hex(parseOk(run.stdout).bytes), input.toString('hex').toUpperCase(), tool);
+            const label = `${tool} ${args.join(' ')}`;
+            assert.ok(run.stdout.includes('\n*\n'), `${label} collapsed a run:\n${run.stdout}`);
+            const parsed = parseOk(run.stdout);
+            assert.strictEqual(hex(parsed.bytes), input.toString('hex').toUpperCase(), label);
+            assert.strictEqual(parsed.format, (args as readonly string[]).includes('-e') ? 'xxdLittleEndian' : tool === 'xxd' ? 'xxd' : 'hexdump', label);
         }
     });
 

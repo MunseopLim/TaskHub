@@ -1,15 +1,17 @@
 # 허용 목록: 모두 제외한 뒤 아래 `!` 항목만 VSIX에 넣는다. 와일드카드 없이 파일 이름으로 적어, 루트나
-# 이 폴더들에 생긴 로그·메모·백업·임시 번들이 섞여 들어가지 않게 한다. 번들·런타임 파일·문서 이미지를
-# 더하거나 바꾸면 여기에도 적는다. src/test/vsixPackaging.test.ts가 빌드 출력·매니페스트·문서 링크와 맞춰 본다.
+# 이 폴더들에 생긴 로그·메모·백업·임시 번들이 섞여 들어가지 않게 한다. 번들·런타임 파일을 더하거나
+# 바꾸면 여기에도 적는다. src/test/vsixPackaging.test.ts가 빌드 출력·매니페스트·코드의 참조와 맞춰 본다.
 **
 
 !package.json
 !package.nls.json
 !package.nls.ko.json
+
+# vsce가 readme.md·changelog.md로 이름을 바꾸고 상대 링크와 이미지를 GitHub 주소로 바꾼다. 그 밖의
+# Markdown(README.en.md, docs/, CONTRIBUTING.md)은 그대로 들어가 설치본에서 링크가 깨지고, 확장이 여는
+# 곳도 없으므로 넣지 않는다. 문서와 스크린샷은 GitHub에서 본다.
 !README.md
-!README.en.md
 !CHANGELOG.md
-!CONTRIBUTING.md
 !LICENSE
 
 # esbuild.js의 번들과, 번들에 포함된 npm 패키지의 라이선스 고지
@@ -43,23 +45,3 @@
 !media/m_icon.svg
 !media/r_icon.svg
 !presets/preset-example.json
-
-# 업데이트 안내·README가 연결하는 문서와 README의 스크린샷
-!docs/actions.md
-!docs/architecture.md
-!docs/features.md
-!docs/integration-tests.md
-!docs/roadmap.md
-!docs/images/hex-bitwise-calculator.webp
-!docs/images/hex-text-converter.webp
-!docs/images/hex-viewer.webp
-!docs/images/hover-macro-expansion.webp
-!docs/images/hover-number-base.webp
-!docs/images/hover-register-decoder.webp
-!docs/images/hover-sfr-bit-field.webp
-!docs/images/hover-struct-size.webp
-!docs/images/json-editor-devices.webp
-!docs/images/memory-map-detail.webp
-!docs/images/problem-matcher.webp
-!docs/images/quick-action-palette.webp
-!docs/images/workflow-overview.webp

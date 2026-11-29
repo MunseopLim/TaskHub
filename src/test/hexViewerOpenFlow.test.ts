@@ -273,8 +273,8 @@ suite('Hex Viewer 진입점 (openHexViewerFile)', () => {
             await openHexFromClipboard(context);
             assert.strictEqual(created.length, 2, '순서 선택을 취소하면 열지 않는다');
 
-            // xxd는 형식이 바이트 순서를 정하므로 묻지 않고, ASCII 열은 읽지 않는다.
-            await vscode.env.clipboard.writeText('00000000: 0800 0020 cafe  ... ....');
+            // xxd는 ASCII 열이 적힌 순서와 맞으면 묻지 않고, ASCII 열은 바이트로 읽지 않는다.
+            await vscode.env.clipboard.writeText('00000000: 0800 0020 cafe  ... ..');
             await openHexFromClipboard(context);
             assert.strictEqual(quickPick.picks.length, 3);
             assert.match(created[2].panel.webview.html, /const INITIAL_PREFERENCES = \{"unitSize":1,/);
@@ -295,6 +295,61 @@ suite('Hex Viewer 진입점 (openHexViewerFile)', () => {
             assert.match(shownErrors[1], /\*/);
             assert.match(shownErrors[1], /hexdump -Cv/);
             assert.match(shownErrors[1], /2번째 줄|line 2/);
+        } finally {
+            quickPick.restore();
+            created.forEach(fake => fake.dispose());
+        }
+    });
+
+    test('xxd -e 출력은 묻지 않고 파일 순서의 바이트를 Little Endian 표시로 열고, ASCII 열로 가릴 수 없는 xxd는 순서를 묻는다', async () => {
+        const created = installFakePanelFactory();
+        let choice: 'written' | 'little' = 'written';
+        const quickPick = stubQuickPick(() => choice);
+        const context = createContext();
+        try {
+            await vscode.env.clipboard.writeText('00000000: 20000008 08000101 6b736154 21627548  ... ....TaskHub!');
+            await openHexFromClipboard(context);
+            assert.strictEqual(quickPick.picks.length, 0);
+            assert.match(created[0].panel.webview.html, /const INITIAL_PREFERENCES = \{"unitSize":4,"endian":"little",/);
+            assert.match(created[0].panel.webview.html, /xxd -e/);
+            created[0].sendReady();
+            assert.deepStrictEqual(Array.from(created[0].posted[0].data),
+                [0x08, 0, 0, 0x20, 0x01, 0x01, 0, 0x08, ...Buffer.from('TaskHub!')]);
+
+            await vscode.env.clipboard.writeText('00000000: 0001 0203  ....');
+            await openHexFromClipboard(context);
+            assert.strictEqual(quickPick.picks.length, 1);
+            // 가릴 수 없는 xxd는 바이트 순서가 아니라 출력한 방식(xxd 기본 / xxd -e)으로 묻는다.
+            assert.match(quickPick.picks[0].options.placeHolder, /xxd -e/);
+            assert.deepStrictEqual(quickPick.picks[0].items.map(item => /\(xxd -e\)$/.test(item.label)), [false, true]);
+            assert.match(quickPick.picks[0].items[0].label, /xxd/);
+
+            // 리뷰 재현: xxd -e의 01 02 03 04와 xxd -g4의 04 03 02 01은 같은 글자다. 고른 대로 연다.
+            await vscode.env.clipboard.writeText('00000000: 04030201                             ....');
+            choice = 'little';
+            await openHexFromClipboard(context);
+            assert.strictEqual(quickPick.picks.length, 2);
+            assert.match(created[2].panel.webview.html, /const INITIAL_PREFERENCES = \{"unitSize":4,"endian":"little",/);
+            created[2].sendReady();
+            assert.deepStrictEqual(Array.from(created[2].posted[0].data), [1, 2, 3, 4]);
+            choice = 'written';
+            await openHexFromClipboard(context);
+            assert.match(created[3].panel.webview.html, /const INITIAL_PREFERENCES = \{"unitSize":1,/);
+            created[3].sendReady();
+            assert.deepStrictEqual(Array.from(created[3].posted[0].data), [4, 3, 2, 1]);
+
+            // 리뷰 재현: ASCII 열에 {ab}가 있는 dump는 C 배열이 아니라 4바이트로 연다.
+            for (const dump of ['00000000: 7b61 627d                                {ab}',
+                '00000000  7b 61 62 7d                                       |{ab}|\n00000004']) {
+                await vscode.env.clipboard.writeText(dump);
+                await openHexFromClipboard(context);
+                const opened = created[created.length - 1];
+                opened.sendReady();
+                assert.deepStrictEqual(Array.from(opened.posted[0].data), [0x7b, 0x61, 0x62, 0x7d], dump);
+            }
+            assert.strictEqual(quickPick.picks.length, 3);
+            created[1].sendReady();
+            assert.deepStrictEqual(Array.from(created[1].posted[0].data), [0, 1, 2, 3]);
         } finally {
             quickPick.restore();
             created.forEach(fake => fake.dispose());

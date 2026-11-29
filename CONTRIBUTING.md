@@ -209,16 +209,21 @@ npm exec --no -- vsce package # TaskHub-<version>.vsix 생성
 생성된 `.vsix` 파일은 VS Code `Extensions: Install from VSIX...` 명령으로 설치해 실제 설치 환경과 동일하게 검증할 수 있습니다.
 
 `.vscodeignore`는 허용 목록입니다. 모든 파일을 제외한 뒤 `!`로 파일 이름을 지정한 것만 VSIX에 넣으므로,
-루트나 `dist/`·`media/`·`docs/`에 생긴 로그·메모·백업·임시 번들은 따로 적지 않아도 빠집니다. 넣는 파일은
-매니페스트(`package.json`, `package.nls*.json`), README 두 벌, `CHANGELOG.md`, `LICENSE`, 실행 번들, 매니페스트와
-코드가 확장 폴더에서 읽는 스키마·내장 예제·아이콘·프리셋, 업데이트 안내와 README가 연결하는 Markdown 문서와
-저용량 WebP 스크린샷, 문서에서 연결하는 `CONTRIBUTING.md`입니다. 번들·런타임 파일을 추가하거나 README에
-스크린샷을 새로 걸면 `.vscodeignore`에도 적으세요.
+루트나 `dist/`·`media/` 등에 생긴 로그·메모·백업·임시 번들은 따로 적지 않아도 빠집니다. 넣는 파일은
+매니페스트(`package.json`, `package.nls*.json`), `README.md`, `CHANGELOG.md`, `LICENSE`, 실행 번들, 매니페스트와
+코드가 확장 폴더에서 읽는 스키마·내장 예제·아이콘·프리셋입니다. 번들·런타임 파일을 추가하면 `.vscodeignore`에도
+적으세요.
+Markdown은 `README.md`와 `CHANGELOG.md`만 넣습니다. `vsce`는 이 둘을 `readme.md`·`changelog.md`로 바꾸고 상대 링크와
+이미지를 GitHub 주소로 바꾸므로, 확장 상세 화면과 업데이트 안내의 링크는 GitHub의 문서와 스크린샷을 엽니다.
+그 밖의 Markdown(`README.en.md`, `docs/`, `CONTRIBUTING.md`)은 링크를 바꾸지 않은 채 들어가 설치본에서 이름이 바뀐
+파일이나 배포하지 않는 파일을 가리키게 되고, 확장이 여는 곳도 없으므로 넣지 않습니다. 그래서 두 파일의 상대 링크는
+저장소에 있는 파일을 가리켜야 합니다.
 `node esbuild.js`(watch 빌드 제외)는 빌드한 모든 번들이 포함한 npm 패키지의 라이선스를 모아
 `dist/THIRD-PARTY-NOTICES.txt`를 만들고, 이 파일도 VSIX에 들어갑니다. 라이선스 파일이 없는 패키지가 번들에
 들어가면 빌드가 실패합니다.
-`vsce`는 기본 README의 이미지와 영문 문서 링크를 GitHub URL로 변환합니다. 포함 규칙이나 이미지 형식을 바꾸면
-실제 VSIX의 파일 목록과 README 링크를 확인하세요. 파일 목록은 `src/test/vsixPackaging.test.ts`가 검사합니다.
+포함 규칙을 바꾸면 실제 VSIX의 파일 목록과 README 링크를 확인하세요. `src/test/vsixPackaging.test.ts`가 파일 목록과
+함께, 실제로 만든 VSIX ZIP 안의 Markdown 링크가 ZIP 안 파일(바뀐 이름 그대로)이나 저장소에 있는 파일의 GitHub 주소를
+가리키는지 검사합니다.
 
 스크린샷 갱신 시 `cwebp`로 원본 해상도와 ICC 프로필을 유지합니다. PNG는
 `cwebp -lossless -exact -q 100 -m 6 -metadata icc input.png -o output.webp`, JPEG는

@@ -181,6 +181,7 @@ export function requestHexContextCopy(mode: 'display' | 'raw'): void {
 function describeClipboardFormat(format: HexClipboardFormat): string {
     switch (format) {
         case 'xxd': return 'xxd';
+        case 'xxdLittleEndian': return 'xxd -e';
         case 'hexdump': return 'hexdump -C';
         case 'memory': return t('메모리 창', 'Memory window');
         case 'cArray': return t('C 배열', 'C array');
@@ -254,10 +255,13 @@ export async function openHexFromClipboard(context: vscode.ExtensionContext): Pr
     let order: 'written' | 'little' = 'written';
     if (ambiguous && little) {
         const unit = uniformTokenUnit(parsed.tokenSizes);
-        const writtenLabel = t('적힌 순서 그대로', 'As written');
+        // xxd는 ASCII 열로 xxd와 xxd -e를 가리지 못했을 때만 여기에 온다. 그때는 출력한 방식으로 묻는다.
+        const xxd = parsed.format === 'xxd';
+        const writtenLabel = xxd ? t('적힌 순서 그대로 (xxd 기본)', 'As written (plain xxd)') : t('적힌 순서 그대로', 'As written');
         const littleLabel = unit > 1
-            ? t(`${unit}바이트 Little Endian 값`, `${unit}-byte little-endian values`)
-            : t('값마다 Little Endian', 'Little-endian per value');
+            ? (xxd ? t(`${unit}바이트 Little Endian 값 (xxd -e)`, `${unit}-byte little-endian values (xxd -e)`)
+                : t(`${unit}바이트 Little Endian 값`, `${unit}-byte little-endian values`))
+            : xxd ? t('값마다 Little Endian (xxd -e)', 'Little-endian per value (xxd -e)') : t('값마다 Little Endian', 'Little-endian per value');
         // TaskHub에서 마지막으로 복사한 것과 같은 바이트가 되는 순서를 맨 앞에 두고, 잘리지 않는
         // description에 표시한다. 그때는 다른 항목이 TaskHub를 다시 가리키지 않게 한다.
         const rememberedOrder = !remembered ? undefined
@@ -270,13 +274,19 @@ export async function openHexFromClipboard(context: vscode.ExtensionContext): Pr
             {
                 label: writtenLabel, order: 'written' as const,
                 description: marker('written', parsed.bytes),
-                detail: t('파일에 적힌 순서대로 바이트를 둡니다 (Big Endian 값과 같습니다).',
-                    'Keeps bytes in the order they are written (same as big-endian values).'),
+                detail: xxd
+                    ? t('xxd를 -e 없이 출력했다면 이것을 고르세요. 적힌 순서대로 바이트를 둡니다.',
+                        'Choose this for xxd output without -e. Keeps bytes in the order they are written.')
+                    : t('파일에 적힌 순서대로 바이트를 둡니다 (Big Endian 값과 같습니다).',
+                        'Keeps bytes in the order they are written (same as big-endian values).'),
             },
             {
                 label: littleLabel, order: 'little' as const,
                 description: marker('little', little),
-                detail: rememberedOrder === 'written'
+                detail: xxd
+                    ? t('xxd -e로 출력했다면 이것을 고르세요. 묶음마다 파일 순서로 되돌립니다.',
+                        'Choose this for xxd -e output. Restores file order within each group.')
+                    : rememberedOrder === 'written'
                     ? t('값마다 바이트 순서를 뒤집습니다. 디버거 등의 Little Endian 표시값을 복사했다면 이것을 고르세요.',
                         'Reverses the bytes of each value. Choose this for little-endian values copied from a debugger or similar tool.')
                     : t('값마다 바이트 순서를 뒤집습니다. TaskHub나 디버거의 Little Endian 표시값을 복사했다면 이것을 고르세요.',
@@ -285,10 +295,13 @@ export async function openHexFromClipboard(context: vscode.ExtensionContext): Pr
         ];
         if (rememberedOrder === 'little') { items.reverse(); }
         const picked = await vscode.window.showQuickPick(items, {
-            placeHolder: t(
-                `${formatLabel} · ${parsed.bytes.length}바이트 · 여러 바이트로 묶인 값의 바이트 순서를 고르세요`,
-                `${formatLabel} · ${parsed.bytes.length} bytes · Choose the byte order of multi-byte values`
-            ),
+            placeHolder: xxd
+                ? t(`xxd · ${parsed.bytes.length}바이트 · ASCII 열로 xxd와 xxd -e를 가릴 수 없습니다. 출력한 방식을 고르세요`,
+                    `xxd · ${parsed.bytes.length} bytes · The ASCII column can't tell plain xxd from xxd -e. Choose how it was dumped`)
+                : t(
+                    `${formatLabel} · ${parsed.bytes.length}바이트 · 여러 바이트로 묶인 값의 바이트 순서를 고르세요`,
+                    `${formatLabel} · ${parsed.bytes.length} bytes · Choose the byte order of multi-byte values`
+                ),
         });
         if (!picked) { return; }
         if (remembered && picked.order === rememberedOrder) {
@@ -298,11 +311,15 @@ export async function openHexFromClipboard(context: vscode.ExtensionContext): Pr
         order = picked.order;
     }
 
-    const unit = parsed.orderFixed ? 1 : uniformTokenUnit(parsed.tokenSizes);
-    const bytes = order === 'little' ? toLittleEndianTokens(parsed.bytes, parsed.tokenSizes) : parsed.bytes;
-    const orderLabel = parsed.orderFixed
-        ? t('적힌 순서', 'as written')
-        : order === 'little' ? t('Little Endian 값', 'little-endian values') : t('적힌 순서', 'as written');
+    // `xxd -e`는 파서가 ASCII 열로 Little Endian 묶음임을 확인하고 파일 순서로 바꿔 둔다.
+    // 붙여넣은 글자와 같은 모양이 되도록 그 묶음 크기의 Little Endian으로 연다.
+    const xxdLittle = parsed.format === 'xxdLittleEndian';
+    if (xxdLittle) { order = 'little'; }
+    // 일반 xxd의 묶음은 값이 아니라 보기 위한 묶음이므로, 적힌 순서로 열면 1바이트 단위로 연다.
+    const plainXxd = parsed.format === 'xxd' && order === 'written';
+    const unit = (parsed.orderFixed && !xxdLittle) || plainXxd ? 1 : uniformTokenUnit(parsed.tokenSizes);
+    const bytes = order === 'little' && !xxdLittle ? toLittleEndianTokens(parsed.bytes, parsed.tokenSizes) : parsed.bytes;
+    const orderLabel = order === 'little' ? t('Little Endian 값', 'little-endian values') : t('적힌 순서', 'as written');
     openHexClipboardPreview(context, {
         bytes,
         // 화면이 붙여넣은 글자와 같은 모양이 되도록 연다. 적힌 순서의 4바이트 값은
