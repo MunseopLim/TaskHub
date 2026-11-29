@@ -288,7 +288,8 @@ suite('MCP 설정 복사', () => {
         });
         assert.strictEqual(errors.length, 2, errors.join('\n'));
         assert.ok(errors[0].includes(path.join(temp, 'dist', 'cli.js')), errors[0]);
-        assert.ok(errors[1].includes(path.join(blocker, 'storage', MCP_LAUNCHER_FILE)), errors[1]);
+        // fsPath, as the message shows it (VS Code lowercases the Windows drive letter).
+        assert.ok(errors[1].includes(vscode.Uri.file(path.join(blocker, 'storage', MCP_LAUNCHER_FILE)).fsPath), errors[1]);
         assert.strictEqual(fs.existsSync(path.join(temp, 's')), false);
         assert.strictEqual(await vscode.env.clipboard.readText(), 'unchanged');
     });

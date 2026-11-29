@@ -93,6 +93,15 @@ function stripComments(text: string): string {
     return parts.join('');
 }
 
+/** 글자마다 정규식을 돌리면 큰 dump에서 느려 문자 코드로 가린다. */
+function isHexCode(code: number): boolean {
+    return (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
+}
+
+function isBlankCode(code: number): boolean {
+    return code === 0x20 || code === 0x09;
+}
+
 /**
  * xxd 줄을 Hex 영역과 ASCII 열로 나눈다. `ascii`는 묶음 순서 판정에 믿고 쓸 수 있을 때만 돌려준다.
  *
@@ -108,7 +117,8 @@ function stripComments(text: string): string {
 function splitXxdLine(line: string, start: number, asciiColumn?: number, budget?: { attempts: number }): { end: number; ascii?: string; asciiStart?: number } {
     const isHexOrSpace = (from: number, to: number) => {
         for (let i = from; i < to; i++) {
-            if (!/[0-9a-f\s]/i.test(line[i])) { return false; }
+            const code = line.charCodeAt(i);
+            if (!isHexCode(code) && !isBlankCode(code)) { return false; }
         }
         return true;
     };
@@ -134,10 +144,10 @@ function splitXxdLine(line: string, start: number, asciiColumn?: number, budget?
     let digitsBefore = 0;
     for (let gap = gaps.exec(line); gap; gap = gaps.exec(line)) {
         for (; counted < gap.index; counted++) {
-            const ch = line[counted];
-            if (/[0-9a-f]/i.test(ch)) {
+            const code = line.charCodeAt(counted);
+            if (isHexCode(code)) {
                 digitsBefore++;
-            } else if (!/\s/.test(ch)) {
+            } else if (!isBlankCode(code)) {
                 return { end: (budget && trimmedAsciiEnd(line, start, budget)) ?? first ?? line.length };
             }
         }
@@ -159,6 +169,8 @@ function splitXxdLine(line: string, start: number, asciiColumn?: number, budget?
 
 /** xxd가 한 줄에 쓰는 최대 길이(`-c 256`)보다 넉넉한 값. 아래 대조는 이보다 긴 줄에서 하지 않는다. */
 const MAX_XXD_LINE = 4096;
+/** ASCII 열 칸을 정할 때 살펴보는 앞쪽 주소 줄 수. */
+const ASCII_COLUMN_SAMPLE_LINES = 256;
 /** 한 번 읽을 때 아래 대조를 하는 최대 횟수. 다른 줄에서 ASCII 열 칸을 알면 대조는 필요 없다. */
 const MAX_TRIMMED_ASCII_ATTEMPTS = 64;
 
@@ -169,7 +181,7 @@ const MAX_TRIMMED_ASCII_ATTEMPTS = 64;
  * 순서 판정에 쓰지 않는다.
  */
 function trimmedAsciiEnd(line: string, start: number, budget: { attempts: number }): number | undefined {
-    if (line.length > MAX_XXD_LINE) { return undefined; }
+    if (line.length > MAX_XXD_LINE || budget.attempts <= 0) { return undefined; }
     const gaps = / {2,}/g;
     gaps.lastIndex = start + Math.max(0, line.slice(start).search(/\S/));
     let counted = start;
@@ -177,10 +189,10 @@ function trimmedAsciiEnd(line: string, start: number, budget: { attempts: number
     let attempts = 0;
     for (let gap = gaps.exec(line); gap; gap = gaps.exec(line)) {
         for (; counted < gap.index; counted++) {
-            const ch = line[counted];
-            if (/[0-9a-f]/i.test(ch)) {
+            const code = line.charCodeAt(counted);
+            if (isHexCode(code)) {
                 digitsBefore++;
-            } else if (!/\s/.test(ch)) {
+            } else if (!isBlankCode(code)) {
                 return undefined;
             }
         }
@@ -280,10 +292,13 @@ export function parseHexClipboardText(input: string, maxBytes: number): HexClipb
     let asciiColumn: number | undefined;
     const trimmedBudget = { attempts: MAX_TRIMMED_ASCII_ATTEMPTS };
     if (format === 'xxd') {
+        // xxd는 모든 줄의 ASCII 열이 같은 칸이므로 앞쪽 줄만 세어도 된다.
         const counts = new Map<number, number>();
+        let sampled = 0;
         for (const line of lines) {
             const addressMatch = COLON_ADDRESS.exec(line);
             if (!addressMatch) { continue; }
+            if (++sampled > ASCII_COLUMN_SAMPLE_LINES) { break; }
             const found = splitXxdLine(line, addressMatch[0].length);
             if (found.asciiStart !== undefined && found.ascii && !found.ascii.startsWith(' ')) {
                 counts.set(found.asciiStart, (counts.get(found.asciiStart) ?? 0) + 1);
