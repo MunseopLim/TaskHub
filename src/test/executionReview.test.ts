@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -13,6 +14,43 @@ import { actionStates } from '../providers/actionStatus';
 import { buildBuiltinVariableContext } from '../builtinVariables';
 import { ActionRunLogCollector } from '../runLogStore';
 import { resolveWindowsDirectExecutable, TaskScheduler } from '../pipelineUtils';
+
+/** `/proc/<pid>/stat`의 상태와 부모 PID. 형식은 `pid (comm) state ppid ...`이고 comm 에 괄호·공백이 있을 수 있어 마지막 ')' 뒤를 읽는다. */
+function parseProcStat(text: string): { state: string; ppid: number } | undefined {
+    const close = text.lastIndexOf(')');
+    if (close < 0) { return undefined; }
+    const [state, ppid] = text.slice(close + 2).split(' ');
+    return state && /^\d+$/.test(ppid ?? '') ? { state, ppid: Number(ppid) } : undefined;
+}
+
+function procStat(pid: number): { state: string; ppid: number } | undefined {
+    try { return parseProcStat(fs.readFileSync(`/proc/${pid}/stat`, 'utf8')); } catch { return undefined; }
+}
+
+/**
+ * `pid`가 아직 끝나지 않았으면 그 상태를, 끝났으면 `undefined`를 돌려준다.
+ *
+ * `kill(pid, 0)`은 종료됐지만 아직 거둬지지 않은 프로세스(Linux 상태 Z/X)에도
+ * 성공한다. 남이 거둘 좀비(예: init 에 입양된 손자)는 이미 끝난 것으로 본다.
+ * **이 프로세스의 직속 자식인 좀비는 끝나지 않은 것으로 본다** — Node 는 libuv 가
+ * 자식을 거둔 뒤에야 `exit`/`close` 를 내므로, 그런 좀비가 보인다는 것은 `close`
+ * 전에 진행했다는 증거다.
+ */
+function runningState(pid: number): string | undefined {
+    try {
+        process.kill(pid, 0);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') { return undefined; }
+        throw error;
+    }
+    if (process.platform !== 'linux') { return 'running'; }
+    const stat = procStat(pid);
+    // kill 이후 사이에 거둬졌다.
+    if (!stat) { return undefined; }
+    const exited = stat.state === 'Z' || stat.state === 'X';
+    if (exited && stat.ppid !== process.pid) { return undefined; }
+    return `state ${stat.state}, ppid ${stat.ppid}, test pid ${process.pid}`;
+}
 
 suite('실행 경계 회귀', function () {
     this.timeout(15000);
@@ -134,13 +172,74 @@ suite('실행 경계 회귀', function () {
         });
     }
 
+    test('parseProcStat는 comm 의 괄호·공백과 무관하게 상태와 부모 PID를 읽는다', () => {
+        assert.deepStrictEqual(parseProcStat('7 (node) S 3097 7 7 0 -1'), { state: 'S', ppid: 3097 });
+        assert.deepStrictEqual(parseProcStat('123 (a) b) c) Z 1 2 3'), { state: 'Z', ppid: 1 });
+        assert.deepStrictEqual(parseProcStat('9 (my proc) R 42 9'), { state: 'R', ppid: 42 });
+        assert.strictEqual(parseProcStat('garbage'), undefined);
+        assert.strictEqual(parseProcStat('5 (x) Z'), undefined);
+    });
+
+    test('runningState는 남이 거둘 좀비만 끝난 것으로 본다', async function () {
+        if (process.platform === 'win32') { this.skip(); }
+        // 백그라운드 sleep 의 부모는 exec 된 `sleep 5` 가 되고, 그 부모는 자식을 거두지 않는다.
+        // 백그라운드 쪽을 0.3초 재워 셸이 exec 하기 전에 거두는 일이 없게 한다.
+        const holder = spawn('/bin/sh', ['-c', 'sleep 0.3 & echo $!; exec sleep 5'], { stdio: ['ignore', 'pipe', 'ignore'] });
+        try {
+            const zombie = await new Promise<number>((resolve, reject) => {
+                let text = '';
+                holder.stdout!.on('data', chunk => {
+                    text += chunk;
+                    if (text.includes('\n')) { resolve(Number(text.trim())); }
+                });
+                holder.on('error', reject);
+            });
+            assert.ok(runningState(holder.pid!), 'A sleeping process is running.');
+            if (process.platform === 'linux') {
+                const deadline = Date.now() + 3000;
+                while (procStat(zombie)?.state !== 'Z' && Date.now() < deadline) { await new Promise(resolve => setTimeout(resolve, 20)); }
+                assert.deepStrictEqual(procStat(zombie), { state: 'Z', ppid: holder.pid }, 'The background child must be a zombie of the holder.');
+                // kill(pid, 0) 은 좀비에도 성공한다 — 그래서 runningState 가 필요하다.
+                process.kill(zombie, 0);
+                assert.strictEqual(runningState(zombie), undefined);
+            }
+        } finally {
+            holder.kill('SIGKILL');
+        }
+    });
+
+    test('runningState는 이 프로세스가 아직 거두지 않은 직속 자식 좀비를 끝나지 않은 것으로 본다', async function () {
+        if (process.platform !== 'linux') { this.skip(); }
+        const child = spawn('/bin/sh', ['-c', 'exit 0'], { stdio: 'ignore' });
+        const exited = new Promise(resolve => child.on('close', resolve));
+        const pid = child.pid!;
+        // 이벤트 루프를 막아 libuv 가 거두지 못하게 한 채로 좀비가 되기를 기다린다.
+        const deadline = Date.now() + 3000;
+        while (procStat(pid)?.state !== 'Z' && Date.now() < deadline) { /* busy wait */ }
+        const stat = procStat(pid);
+        const state = runningState(pid);
+        await exited;
+        assert.deepStrictEqual(stat, { state: 'Z', ppid: process.pid });
+        assert.match(state ?? '', /^state Z, ppid \d+/);
+        assert.strictEqual(runningState(pid), undefined, 'Once reaped, the child is gone.');
+    });
+
     test('예기치 않은 스케줄러 예외는 실행 중인 형제 프로세스를 중단하고 종료까지 기다린다', async () => {
         const originalDialog = vscode.window.showOpenDialog;
         const originalComplete = TaskScheduler.prototype.markCompleted;
         const marker = new Error('unexpected scheduler failure');
         const pidFile = path.join(workspace, 'child.pid');
         const script = path.join(workspace, 'child.cjs');
-        fs.writeFileSync(script, "require('fs').writeFileSync('child.pid', String(process.pid)); setInterval(() => {}, 1000);");
+        fs.writeFileSync(script, [
+            "const fs = require('fs');",
+            // 실패했을 때 직속 자식이었는지 알 수 있게 부모와 실행 파일도 남긴다. rename 으로 반쯤 쓴 내용이 읽히지 않게 한다.
+            "fs.writeFileSync('child.pid.tmp', [process.pid, process.ppid, process.execPath].join(' '));",
+            "fs.renameSync('child.pid.tmp', 'child.pid');",
+            // SIGTERM 뒤에도 잠시 살아 있어, 종료를 기다리지 않고 진행하는 회귀가 타이밍과 무관하게 걸린다.
+            // 0.3초는 종료 유예(1초)와 drain 상한(2초) 안이다.
+            "process.on('SIGTERM', () => setTimeout(() => process.exit(0), 300));",
+            "setInterval(() => {}, 1000);",
+        ].join('\n'));
         let release!: (uris: vscode.Uri[]) => void;
         const dialog = new Promise<vscode.Uri[]>(resolve => { release = resolve; });
         vscode.window.showOpenDialog = () => dialog;
@@ -157,12 +256,16 @@ suite('실행 경계 회귀', function () {
             const deadline = Date.now() + 5000;
             while (!fs.existsSync(pidFile) && Date.now() < deadline) { await new Promise(resolve => setTimeout(resolve, 20)); }
             assert.ok(fs.existsSync(pidFile), 'The sibling must be running before injecting the scheduler exception.');
-            childPid = Number(fs.readFileSync(pidFile, 'utf8'));
-            assert.ok(childPid > 0);
-            process.kill(childPid, 0);
+            const childInfo = fs.readFileSync(pidFile, 'utf8');
+            childPid = Number(childInfo.split(' ')[0]);
+            assert.ok(childPid > 0, childInfo);
+            assert.ok(runningState(childPid), 'The sibling must still be running before the exception.');
             release([vscode.Uri.file(script)]);
             assert.strictEqual(await execution, marker);
-            assert.throws(() => process.kill(childPid!, 0), 'Pipeline rejection must wait for the owned child to exit.');
+            // 일정 시간 기다렸다 확인하지 않는다. 거부 시점에 이미 끝나 있어야 한다.
+            const after = runningState(childPid);
+            assert.strictEqual(after, undefined,
+                `Pipeline rejection must wait for the owned child to exit (child pid/ppid/exec: ${childInfo}; now ${after}).`);
         } finally {
             release([]);
             if (childPid) { try { process.kill(childPid, 'SIGKILL'); } catch { /* Already drained. */ } }
