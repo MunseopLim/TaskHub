@@ -174,7 +174,7 @@ suite('릴리스 버전 검사 CLI', function () {
     }
 
     test('문서·테스트·지침·CI·검증 스크립트만 변경하면 버전을 유지한다', () => {
-        for (const file of ['docs/features.md', 'docs/images/screenshot.webp', 'README.md', 'AGENTS.md', 'CLAUDE.md', '.github/workflows/ci.yml', 'src/test/example.test.ts', 'scripts/check-release-version.cjs', 'scripts/test_encoding.py']) {
+        for (const file of ['docs/features.md', 'docs/images/screenshot.webp', 'README.md', 'AGENTS.md', 'CLAUDE.md', '.github/workflows/ci.yml', '.githooks/pre-commit', 'src/test/example.test.ts', 'scripts/check-release-version.cjs', 'scripts/test_encoding.py']) {
             write(file, 'development change\n');
         }
         assert.match(check(0), /개발\/문서 변경만 있음/);

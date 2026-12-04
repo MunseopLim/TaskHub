@@ -87,7 +87,7 @@ function requiresRelease(file) {
     if (developmentFiles.has(file) || /\.md$/i.test(file)) {
         return false;
     }
-    if (/^(?:src\/test|tests?|docs|examples|\.github|\.agents|\.codex|\.claude)(?:\/|$)/.test(file)) {
+    if (/^(?:src\/test|tests?|docs|examples|\.github|\.githooks|\.agents|\.codex|\.claude)(?:\/|$)/.test(file)) {
         return false;
     }
     // src, media, presets, schema, NLS, 빌드/패키징 설정 및 새 배포 파일 포함.

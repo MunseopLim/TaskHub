@@ -83,6 +83,12 @@ npm run test:cli-package
 6. **변경 유형별 문서 동반 갱신**: 아래 [변경 유형별 체크리스트](#변경-유형별-체크리스트)를 따라 같은 커밋/PR에 필요한 문서가 모두 포함되었는지 확인한다.
 7. **검증 결과 구분**: 로컬 OS·Node.js 버전·수행한 검사·결과를 기록하고, 실행하지 못한 검사는 항목과 이유를 명시한다. 실제 GitHub 결과를 보고할 때는 해당 커밋과 실행/job을 확인한다. 로컬 통과만으로 GitHub CI나 Windows 검사가 통과했다고 보고하지 않는다.
 
+#### 로컬 pre-commit hook
+
+[.githooks/pre-commit](.githooks/pre-commit)은 커밋할 때마다 빠르게 끝나는 검사인 `check-version`·`check-types`·`lint`를 실행하고, 하나라도 실패하면 커밋을 중단한다. 저장소를 받은 뒤 한 번 `npm run hooks:install`(`git config core.hooksPath .githooks`)로 켠다. Windows에서는 Git for Windows의 sh로 실행된다.
+
+이 hook은 위 체크리스트를 대신하지 않는다. 수 분이 걸리는 `npm run test` 전체와 `npm run package`는 hook에 넣지 않았으므로 체크리스트대로 직접 통과시킨다. hook을 한 번 건너뛰어야 할 때만 `git commit --no-verify`를 쓰고, 건너뛴 검사는 커밋 전에 따로 실행한다.
+
 검증을 위해 원격 실행을 만드는 푸시·태그 게시·릴리스 생성은 별도 권한이 필요한 작업이다.
 커밋과 푸시의 허용 범위는 [Git 커밋과 푸시 권한](AGENTS.md#git-커밋과-푸시-권한)을 따른다.
 
