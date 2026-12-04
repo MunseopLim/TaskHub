@@ -1560,6 +1560,7 @@
     "watch-tests": "tsc -p . -w --outDir out",
     "pretest": "npm run check-version && npm run compile-tests && npm run lint && node esbuild.js",
     "check-version": "node scripts/check-release-version.cjs",
+    "hooks:install": "git config core.hooksPath .githooks",
     "check-types": "tsc --noEmit",
     "lint": "eslint src --max-warnings 0",
     "test": "vscode-test",

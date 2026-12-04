@@ -1,0 +1,22 @@
+#!/bin/sh
+# TaskHub pre-commit — 커밋 전에 빠르게 끝나는 검사만 실행한다.
+# 전체 테스트(npm run test)는 수 분이 걸려 여기서 돌리지 않는다. CONTRIBUTING.md의 커밋 전 체크리스트를 따른다.
+# 켜기: npm run hooks:install   /   한 번 건너뛰기: git commit --no-verify
+
+fail() {
+    echo "" >&2
+    echo "pre-commit: '$1' 검사가 실패해 커밋을 중단했습니다." >&2
+    echo "pre-commit: 원인을 고친 뒤 다시 커밋하세요. (긴급할 때만 git commit --no-verify)" >&2
+    exit 1
+}
+
+echo "pre-commit: 버전 검사"
+npm run --silent check-version || fail "check-version"
+
+echo "pre-commit: 타입 검사"
+npm run --silent check-types || fail "check-types"
+
+echo "pre-commit: 린트"
+npm run --silent lint || fail "lint"
+
+echo "pre-commit: 통과"
