@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { BUNDLED_PRESET_FILES } from '../extension';
+import { SENSOR_EXAMPLE_ACTIONS_FILE, SENSOR_EXAMPLE_DIR, SENSOR_EXAMPLE_FILES } from '../sensorExample';
 
 const extensionRoot = path.resolve(__dirname, '../..');
 
@@ -54,11 +55,13 @@ suite('VSIX 패키지 구성', () => {
         const shipped = ['package.nls.json', 'package.nls.ko.json', 'README.md', 'CHANGELOG.md',
             'LICENSE', 'dist/extension.js', 'dist/cli.js', 'dist/THIRD-PARTY-NOTICES.txt',
             'schema/actions.schema.json', 'media/actions.json', 'media/h_icon.png', 'media/h_icon.svg',
-            'presets/preset-example.json'];
+            'presets/preset-example.json', 'examples/sensor_pipeline/actions.json', 'examples/sensor_pipeline/image_pipeline.py',
+            'examples/sensor_pipeline/.gitignore'];
         const stray = ['zz-broken.log', 'notes.md', 'TaskHub_Design.md', '.env', '.DS_Store', 'media/.DS_Store',
             'dist/extension.js.map', 'dist/taskhub-cli-1.0.0.tgz', 'bin/taskhub.cjs', 'schema/.vscode/settings.json',
             'presets/preset-mine.json', 'docs/images/raw.png', 'src/extension.ts', 'out/test/a.js', 'scripts/build.cjs',
-            'examples/README.md', 'node_modules/ajv/package.json', 'taskhub-1.0.0.vsix', 'CLAUDE.md', 'AGENTS.md',
+            'examples/README.md', 'examples/sensor_pipeline/README.md', 'examples/sensor_pipeline/build/sensor-node.bin',
+            'examples/command_shell/actions.json', 'node_modules/ajv/package.json', 'taskhub-1.0.0.vsix', 'CLAUDE.md', 'AGENTS.md',
             // Leftovers inside the shipped folders: temporary bundles, backups, drafts.
             'dist/temporary-review.js', 'dist/extension.old.js', 'media/customer-actions.backup.json', 'media/new_icon.svg',
             'docs/local-draft.md', 'docs/images/draft.webp', 'schema/old.schema.json', 'presets/preset-example.json.bak',
@@ -87,6 +90,10 @@ suite('VSIX 패키지 구성', () => {
         const runtime = new Set([...manifest, ...[...BUNDLED_PRESET_FILES].map(file => 'presets/' + file),
             'media/actions.json', 'media/actions_example.json', 'media/links_example.json', 'media/favorites_example.json']);
         assert.deepStrictEqual([...inFolder('media'), ...inFolder('presets'), ...inFolder('schema')], [...runtime].sort());
+
+        // The sensor example the Actions empty state copies into a workspace, and no other example file.
+        assert.deepStrictEqual(inFolder('examples'),
+            [SENSOR_EXAMPLE_ACTIONS_FILE, ...SENSOR_EXAMPLE_FILES].map(file => `${SENSOR_EXAMPLE_DIR}/${file}`).sort());
 
         // vsce renames README.md/CHANGELOG.md and rewrites their relative links and images to the repository on GitHub.
         // Any other Markdown would ship with relative links to renamed or unshipped files, so none ships.

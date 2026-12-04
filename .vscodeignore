@@ -45,3 +45,9 @@
 !media/m_icon.svg
 !media/r_icon.svg
 !presets/preset-example.json
+
+# Actions 빈 화면의 *센서 예제로 시작*이 워크스페이스로 복사·병합하는 예제(src/sensorExample.ts의
+# SENSOR_EXAMPLE_FILES와 actions.json). 예제 README는 상대 링크가 깨지므로 넣지 않는다.
+!examples/sensor_pipeline/actions.json
+!examples/sensor_pipeline/image_pipeline.py
+!examples/sensor_pipeline/.gitignore

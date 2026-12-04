@@ -4,7 +4,7 @@
   "description": "%extension.description%",
   "icon": "media/h_icon.png",
   "publisher": "Munseop",
-  "version": "0.9.14",
+  "version": "0.9.15",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -756,6 +756,11 @@
         "icon": "$(cloud-upload)"
       },
       {
+        "command": "taskhub.startSensorExample",
+        "title": "%cmd.startSensorExample%",
+        "category": "TaskHub"
+      },
+      {
         "command": "taskhub.importActions",
         "title": "%cmd.importActions%",
         "category": "TaskHub",
@@ -1185,6 +1190,11 @@
         {
           "command": "taskhub.showExampleJsonQuickPick",
           "when": "view == mainView.main",
+          "group": "9_taskhub@1"
+        },
+        {
+          "command": "taskhub.startSensorExample",
+          "when": "view == mainView.main && workbenchState != empty",
           "group": "9_taskhub@1"
         },
         {
