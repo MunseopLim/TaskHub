@@ -4,7 +4,7 @@
   "description": "%extension.description%",
   "icon": "media/h_icon.png",
   "publisher": "Munseop",
-  "version": "0.9.12",
+  "version": "0.9.13",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -804,6 +804,26 @@
         "category": "TaskHub"
       },
       {
+        "command": "taskhub.managePreferredSourceRoot",
+        "title": "%cmd.managePreferredSourceRoot%",
+        "category": "TaskHub"
+      },
+      {
+        "command": "taskhub.openSourceOriginal",
+        "title": "%cmd.openSourceOriginal%",
+        "category": "TaskHub"
+      },
+      {
+        "command": "taskhub.openBuildCopy",
+        "title": "%cmd.openBuildCopy%",
+        "category": "TaskHub"
+      },
+      {
+        "command": "taskhub.compareWithBuildCopy",
+        "title": "%cmd.compareWithBuildCopy%",
+        "category": "TaskHub"
+      },
+      {
         "command": "taskhub.hexViewer.copyDisplay",
         "title": "%cmd.hexViewer.copyDisplay%",
         "category": "TaskHub"
@@ -909,6 +929,18 @@
     ],
     "menus": {
       "commandPalette": [
+        {
+          "command": "taskhub.openSourceOriginal",
+          "when": "taskhub.buildCopyRootLinked"
+        },
+        {
+          "command": "taskhub.openBuildCopy",
+          "when": "taskhub.buildCopyRootLinked"
+        },
+        {
+          "command": "taskhub.compareWithBuildCopy",
+          "when": "taskhub.buildCopyRootLinked"
+        },
         {
           "command": "taskhub.hexViewer.copyDisplay",
           "when": "false"

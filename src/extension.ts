@@ -22,6 +22,7 @@ import { mergeProcessEnvironment, windowsCmdPath, windowsPowerShellPath } from '
 import { StringDecoder } from 'string_decoder';
 import { ActionItem, Action as PipelineAction } from './schema';
 import { NumberBaseHoverProvider, registerHoverCopyCommand } from './numberBaseHoverProvider';
+import { activatePreferredSourceRoots } from './preferredSourceRoot';
 import type { JsonEditorOpenHistory } from './jsonEditor';
 import { coerceToUri, openMarkdownPreview, openHtmlInBrowser } from './previewOpener';
 import { openBrowserTask } from './browserTask';
@@ -11699,7 +11700,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     );
 
     // Register hover provider for number base conversion and SFR bit fields in C/C++ files
-    const numberBaseHoverProvider = new NumberBaseHoverProvider();
+    // 선호 소스 root: 상태바·관리 명령·원본/빌드 복사본 이동. Hover는 후보를 좁히는 데만 쓴다.
+    const preferredSourceRoots = activatePreferredSourceRoots(context);
+    const numberBaseHoverProvider = new NumberBaseHoverProvider(
+        uri => vscode.workspace.getWorkspaceFolder(uri),
+        undefined,
+        uri => preferredSourceRoots.activeRootForUri(uri)
+    );
     context.subscriptions.push(
         registerHoverCopyCommand(),
         vscode.languages.registerHoverProvider(

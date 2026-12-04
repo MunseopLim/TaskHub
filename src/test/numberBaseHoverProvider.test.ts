@@ -1220,6 +1220,154 @@ suite('NumberBaseHoverProvider Test Suite', () => {
                 } finally { cancellation.dispose(); }
             });
         });
+
+        suite('preferred source root', () => {
+            const rootPath = (dir: string): string => vscode.Uri.file(dir).fsPath;
+            const unresolved = /cannot be determined|확정할 수 없습니다/;
+            const basis = /Preferred source:|선호 소스 기준:/;
+
+            test('the only numeric candidate inside the preferred root is detailed first and other candidates stay listed', async () => {
+                const source = sourceDocument('/hover/source.c', 'VALUE');
+                const first = sourceDocument('/hover/project-a/config.h', '#define VALUE 1');
+                const second = sourceDocument('/hover/project-b/config.h', '#define VALUE 8');
+                const asked: string[] = [];
+                const preferred = new NumberBaseHoverProvider(() => undefined, undefined, uri => {
+                    asked.push(uri.toString());
+                    return rootPath('/hover/project-a');
+                });
+                for (const definitions of [[location(first), location(second)], [location(second), location(first)]]) {
+                    await withLsp([first, second], command => command === 'vscode.executeDefinitionProvider' ? definitions : [], async () => {
+                        const cancellation = new vscode.CancellationTokenSource();
+                        try {
+                            const hover = await preferred.provideHover(source, new vscode.Position(0, 1), cancellation.token);
+                            const text = markdownText(hover);
+                            assert.match(text, basis);
+                            assert.doesNotMatch(text, unresolved);
+                            assert.ok(text.search(basis) < text.indexOf('command:taskhub.copyHoverValue'),
+                                'the basis is named before the detail');
+                            const copies = copyValues(hover!.contents[0] as vscode.MarkdownString);
+                            assert.ok(copies.includes('1'));
+                            assert.ok(!copies.includes('8'), 'the value outside the root is not copied');
+                            assert.ok(text.includes('project-a/config.h'));
+                            assert.ok(text.includes('project-b/config.h'), 'candidates outside the root are not hidden');
+                            assert.match(text, /\((?:preferred source|선호 소스)\)/);
+                        } finally { cancellation.dispose(); }
+                    });
+                }
+                assert.ok(asked.includes(source.uri.toString()), 'the hovered document chooses the workspace folder root');
+            });
+
+            for (const [name, root] of [
+                ['no root', undefined],
+                ['a root that holds both candidates', '/hover'],
+                ['a root that holds neither candidate', '/hover/project-c'],
+                ['a sibling whose name only starts with the root name', '/hover/project'],
+            ] as const) {
+                test(`candidates that cannot be narrowed keep the conflict guidance: ${name}`, async () => {
+                    const source = sourceDocument('/hover/source.c', 'VALUE');
+                    const first = sourceDocument('/hover/project-a/config.h', '#define VALUE 1');
+                    const second = sourceDocument('/hover/project-b/config.h', '#define VALUE 8');
+                    const preferred = new NumberBaseHoverProvider(() => undefined, undefined,
+                        () => root === undefined ? undefined : rootPath(root));
+                    await withLsp([first, second], command => command === 'vscode.executeDefinitionProvider'
+                        ? [location(first), location(second)] : [], async () => {
+                        const cancellation = new vscode.CancellationTokenSource();
+                        try {
+                            const text = markdownText(await preferred.provideHover(source, new vscode.Position(0, 1), cancellation.token));
+                            assert.match(text, unresolved);
+                            assert.doesNotMatch(text, basis);
+                            assert.doesNotMatch(text, /command:taskhub.copyHoverValue/);
+                        } finally { cancellation.dispose(); }
+                    });
+                });
+            }
+
+            test('an unchecked candidate inside the root cannot be passed over for one outside it', async () => {
+                const source = sourceDocument('/hover/source.c', 'X;');
+                const inside = sourceDocument('/hover/project-a/a.h', 'const int X = 1;');
+                const first = sourceDocument('/hover/project-b/b.h', 'const int X = 2;');
+                const second = sourceDocument('/hover/project-c/c.h', 'const int X = 3;');
+                const preferred = new NumberBaseHoverProvider(() => undefined, { timeoutMs: 25, maxCandidates: 16 },
+                    () => rootPath('/hover/project-a'));
+                await withLsp([first, second], command => command === 'vscode.executeDefinitionProvider'
+                    ? [location(inside), location(first), location(second)] : [], async () => {
+                    const open = vscode.workspace.openTextDocument;
+                    (vscode.workspace as any).openTextDocument = (uri: vscode.Uri) => uri.toString() === inside.uri.toString()
+                        ? new Promise(() => {}) : open(uri);
+                    const cancellation = new vscode.CancellationTokenSource();
+                    try {
+                        const text = markdownText(await preferred.provideHover(source, new vscode.Position(0, 0), cancellation.token));
+                        assert.match(text, unresolved);
+                        assert.doesNotMatch(text, basis);
+                    } finally {
+                        (vscode.workspace as any).openTextDocument = open;
+                        cancellation.dispose();
+                    }
+                });
+            });
+
+            test('a provider timeout may hide a second root candidate, so the conflict remains', async () => {
+                const source = sourceDocument('/hover/source.c', 'VALUE');
+                const first = sourceDocument('/hover/project-a/config.h', '#define VALUE 1');
+                const second = sourceDocument('/hover/project-b/config.h', '#define VALUE 8');
+                const preferred = new NumberBaseHoverProvider(() => undefined, { timeoutMs: 25, maxCandidates: 16 },
+                    () => rootPath('/hover/project-a'));
+                await withLsp([first, second], command => command === 'vscode.executeDefinitionProvider'
+                    ? [location(first), location(second)] : new Promise(() => {}), async () => {
+                    const cancellation = new vscode.CancellationTokenSource();
+                    try {
+                        const text = markdownText(await preferred.provideHover(source, new vscode.Position(0, 1), cancellation.token));
+                        assert.match(text, unresolved);
+                        assert.doesNotMatch(text, basis);
+                    } finally { cancellation.dispose(); }
+                });
+            });
+
+            test('SFR and Register details use the only candidate inside the root', async () => {
+                const root = () => rootPath('/hover/a');
+                const preferred = new NumberBaseHoverProvider(() => undefined, undefined, root);
+                const fieldSource = sourceDocument('/hover/source.c', 'reg.mode;');
+                const fieldA = sourceDocument('/hover/a/first.h', 'Type mode : 4; // [3:0] [RW][0x0] Mode');
+                const fieldB = sourceDocument('/hover/b/second.h', 'Type mode : 4; // [7:4] [RW][0x0] Mode');
+                await withLsp([fieldA, fieldB], command => command === 'vscode.executeDefinitionProvider'
+                    ? [location(fieldB), location(fieldA)] : [], async () => {
+                    const text = markdownText(await (preferred as any).tryBitFieldHover(fieldSource, new vscode.Position(0, 5)));
+                    assert.match(text, basis);
+                    assert.match(text, /Bit Mask/);
+                    assert.match(text, /3:0/);
+                    assert.ok(text.includes('b/second.h'));
+                    assert.ok(text.search(basis) < text.indexOf('Bit Mask'));
+                });
+
+                const registerSource = sourceDocument('/hover/source.c', 'REG reg = 0x8;');
+                const typeA = sourceDocument('/hover/a/reg-first.h', 'struct REG {\nType mode : 4; // [3:0] [RW][0x0] Mode\n};');
+                const typeB = sourceDocument('/hover/b/reg-second.h', 'struct REG {\nType mode : 4; // [7:4] [RW][0x0] Mode\n};');
+                await withLsp([typeA, typeB], command => command === 'vscode.executeDefinitionProvider'
+                    ? [location(typeA), location(typeB)] : [], async () => {
+                    const text = markdownText(await (preferred as any).tryRegisterValueDecoding(registerSource, new vscode.Position(0, 11)));
+                    assert.match(text, basis);
+                    assert.match(text, /Decoded Bit Fields/);
+                    assert.doesNotMatch(text, unresolved);
+                    assert.ok(text.includes('b/reg-second.h'));
+                });
+            });
+
+            test('agreeing candidates keep the existing result without a preferred-source basis', async () => {
+                const source = sourceDocument('/hover/source.c', 'VALUE');
+                const first = sourceDocument('/hover/project-a/config.h', '#define VALUE 8');
+                const second = sourceDocument('/hover/project-b/config.h', '#define VALUE 8');
+                const preferred = new NumberBaseHoverProvider(() => undefined, undefined, () => rootPath('/hover/project-a'));
+                await withLsp([first, second], command => command === 'vscode.executeDefinitionProvider'
+                    ? [location(first), location(second)] : [], async () => {
+                    const cancellation = new vscode.CancellationTokenSource();
+                    try {
+                        const text = markdownText(await preferred.provideHover(source, new vscode.Position(0, 1), cancellation.token));
+                        assert.match(text, /command:taskhub.copyHoverValue/);
+                        assert.doesNotMatch(text, basis);
+                    } finally { cancellation.dispose(); }
+                });
+            });
+        });
     });
 
     suite('Number Parsing Tests', () => {

@@ -14,6 +14,7 @@ import { MacroExpander, MacroDefinition } from './macroExpander';
 import { RegisterDecoder, RegisterDefinition, RegisterDecodingResult } from './registerDecoder';
 import { StructSizeCalculator, StructSizeResult, TypeConfigFile } from './structSizeCalculator';
 import { t } from './i18n';
+import { isPathWithin } from './preferredSourceRoot';
 
 /** Cache entry for type config loaded from taskhub_types.json */
 interface TypeConfigCacheEntry {
@@ -63,6 +64,8 @@ interface CandidateResolution<T> {
     unverified?: boolean;
     /** Recognized values can conflict within a single LSP hover location. */
     hasValueEvidence?: boolean;
+    /** A provider timed out, so another definition location may be missing. */
+    locationsIncomplete?: boolean;
 }
 
 interface HoverRequest {
@@ -234,7 +237,9 @@ export class NumberBaseHoverProvider implements vscode.HoverProvider {
     constructor(
         private readonly workspaceFolderForUri: (uri: vscode.Uri) => vscode.WorkspaceFolder | undefined
             = uri => vscode.workspace.getWorkspaceFolder(uri),
-        private readonly limits = { timeoutMs: LSP_TIMEOUT_MS, maxCandidates: MAX_HOVER_DEFINITION_CANDIDATES }
+        private readonly limits = { timeoutMs: LSP_TIMEOUT_MS, maxCandidates: MAX_HOVER_DEFINITION_CANDIDATES },
+        /** The user's preferred source root for the hovered document's workspace folder, when usable. */
+        private readonly preferredSourceRootForUri: (uri: vscode.Uri) => string | undefined = () => undefined
     ) {}
 
     // M12 성능 캐시 — 같은 문서 버전이면 호버마다 전체 텍스트를 다시
@@ -406,21 +411,54 @@ export class NumberBaseHoverProvider implements vscode.HoverProvider {
         return `${folder ? `${folder.name}/${path.relative(folder.uri.fsPath, location.uri.fsPath).replace(/\\/g, '/')}` : location.uri.fsPath}:${location.range.start.line + 1}`;
     }
 
-    private appendCandidates<T>(md: vscode.MarkdownString, resolution: CandidateResolution<T>, describe: (value: T) => string): void {
+    private candidateLink(location: vscode.Location): string {
+        const label = escapeHoverText(this.candidatePath(location));
+        const target = location.uri.with({ fragment: String(location.range.start.line + 1) }).toString()
+            .replace(/\(/g, '%28').replace(/\)/g, '%29');
+        return location.uri.scheme.toLowerCase() === 'command' ? label : `[${label}](${target})`;
+    }
+
+    private appendCandidates<T>(md: vscode.MarkdownString, resolution: CandidateResolution<T>, describe: (value: T) => string,
+        preferred?: HoverCandidate<T>): void {
         md.appendMarkdown(`\n\n**${t('정의 후보', 'Definition candidates')}:**\n\n`);
         for (const candidate of resolution.candidates) {
-            const label = escapeHoverText(this.candidatePath(candidate.location));
-            const target = candidate.location.uri.with({ fragment: String(candidate.location.range.start.line + 1) }).toString()
-                .replace(/\(/g, '%28').replace(/\)/g, '%29');
-            const link = candidate.location.uri.scheme.toLowerCase() === 'command' ? label : `[${label}](${target})`;
+            const link = this.candidateLink(candidate.location);
             const detail = candidate.unchecked ? t('확인하지 못함', 'Not checked')
                 : candidate.value === null ? t('해석하지 못함', 'Unresolved') : describe(candidate.value);
-            md.appendMarkdown(`- ${link} — ${escapeHoverText(detail)}\n`);
+            const marker = candidate === preferred ? ` (${t('선호 소스', 'preferred source')})` : '';
+            md.appendMarkdown(`- ${link} — ${escapeHoverText(detail + marker)}\n`);
         }
         if (resolution.incomplete || resolution.unverified) {
             md.appendText(t('시간·후보 수 제한 또는 조회 실패로 확인하지 못한 후보가 있습니다.',
                 'Some candidates could not be checked because a time/candidate limit was reached or a lookup failed.'));
         }
+    }
+
+    /**
+     * When candidates cannot agree, the user's preferred source root may still name one of them.
+     * It must be the only candidate inside that root, and every location must be known: a root
+     * candidate that was not checked, or one beyond a limit, could be a second one.
+     */
+    private preferredCandidate<T>(resolution: CandidateResolution<T>, documentUri: vscode.Uri): HoverCandidate<T> | undefined {
+        if (resolution.incomplete || resolution.locationsIncomplete || resolution.candidates.length < 2) { return undefined; }
+        const root = this.preferredSourceRootForUri(documentUri);
+        if (!root) { return undefined; }
+        const inside = resolution.candidates.filter(candidate =>
+            candidate.location.uri.scheme === 'file' && isPathWithin(candidate.location.uri.fsPath, root));
+        if (inside.length !== 1) { return undefined; }
+        const [candidate] = inside;
+        return candidate.unchecked || candidate.value === null ? undefined : candidate;
+    }
+
+    /** Name the preferred-source basis before the detail table; the root is a user hint, not build evidence. */
+    private preferredSourceContent(location: vscode.Location, detail: vscode.MarkdownString): vscode.MarkdownString {
+        const md = createCopyableHoverMarkdown();
+        md.appendMarkdown(`**${t('선호 소스 기준', 'Preferred source')}:** ${this.candidateLink(location)}\n\n`);
+        md.appendText(t('정의 후보가 서로 달라 선호 소스 루트 안의 유일한 후보로 표시합니다. 실제 빌드에 포함되는지는 확인하지 않습니다.',
+            'Definitions differ, so the only candidate inside the preferred source root is shown. TaskHub does not check whether it is part of the actual build.'));
+        md.appendMarkdown('\n\n');
+        md.appendMarkdown(detail.value);
+        return md;
     }
 
     private unresolvedCandidates<T>(resolution: CandidateResolution<T>, describe: (value: T) => string): vscode.MarkdownString {
@@ -589,8 +627,17 @@ export class NumberBaseHoverProvider implements vscode.HoverProvider {
             }
         }
 
+        const preferredIdentifier = this.preferredCandidate(identifier, document.uri);
+        const identifierRange = document.getWordRangeAtPosition(position);
+        if (preferredIdentifier && preferredIdentifier.value !== null && identifierRange) {
+            const content = this.preferredSourceContent(preferredIdentifier.location,
+                this.generateHoverContent(preferredIdentifier.value, document.getText(identifierRange)));
+            this.appendCandidates(content, identifier, value => String(value), preferredIdentifier);
+            return new vscode.Hover(content, identifierRange);
+        }
+
         if (this.hasValueCandidates(identifier)) {
-            return new vscode.Hover(this.unresolvedCandidates(identifier, value => String(value)), document.getWordRangeAtPosition(position));
+            return new vscode.Hover(this.unresolvedCandidates(identifier, value => String(value)), identifierRange);
         }
 
         return undefined;
@@ -667,7 +714,8 @@ export class NumberBaseHoverProvider implements vscode.HoverProvider {
             .sort((a, b) => this.hoverKey(a.location.uri, a.location.range.start).localeCompare(this.hoverKey(b.location.uri, b.location.range.start)));
         if (!this.requestSnapshotValid(request)) { return { candidates: [], incomplete: false }; }
         const unverified = definitions.incomplete || candidates.some(candidate => candidate.unchecked);
-        return { candidates, incomplete: definitions.candidateLimitReached, unverified, hasValueEvidence };
+        return { candidates, incomplete: definitions.candidateLimitReached, unverified, hasValueEvidence,
+            locationsIncomplete: definitions.incomplete };
     }
 
     /**
@@ -1427,7 +1475,19 @@ export class NumberBaseHoverProvider implements vscode.HoverProvider {
         const describe = (info: CompleteBitFieldInfo): string =>
             `${info.fieldName} [${info.commentInfo!.bitPosition}] [${info.commentInfo!.accessType}] ${info.commentInfo!.resetValue} — ${info.commentInfo!.description}`;
         const info = this.resolvedCandidateValue(resolution);
-        if (!info) { return new vscode.Hover(this.unresolvedCandidates(resolution, describe), wordRange); }
+        if (!info) {
+            const preferred = this.preferredCandidate(resolution, document.uri);
+            const preferredTarget = preferred ? documents.get(preferred.location.uri.toString()) : undefined;
+            if (preferred?.value && preferredTarget) {
+                const line = preferred.location.range.start.line;
+                const content = this.preferredSourceContent(preferred.location, this.generateBitFieldHoverContent(preferred.value,
+                    extractHierarchy(this.getDocumentLines(preferredTarget), line),
+                    this.candidatePath(preferred.location).replace(/:\d+$/, ''), line + 1));
+                this.appendCandidates(content, resolution, describe, preferred);
+                return new vscode.Hover(content, wordRange);
+            }
+            return new vscode.Hover(this.unresolvedCandidates(resolution, describe), wordRange);
+        }
         const location = candidates[0].location;
         const target = documents.get(location.uri.toString())!;
         const content = this.generateBitFieldHoverContent(info,
@@ -1528,6 +1588,16 @@ export class NumberBaseHoverProvider implements vscode.HoverProvider {
             // does not establish that the assignment has a register layout to decode.
             if (!this.hasValueCandidates(resolution)) { return null; }
             const definition = this.resolvedCandidateValue(resolution);
+            const preferred = definition ? undefined : this.preferredCandidate(resolution, document.uri);
+            if (preferred?.value) {
+                const preferredDecoded = new RegisterDecoder().decodeValue(value, preferred.value);
+                if (preferredDecoded.success) {
+                    const content = this.preferredSourceContent(preferred.location,
+                        this.generateRegisterDecodingContent(preferredDecoded));
+                    this.appendCandidates(content, resolution, describe, preferred);
+                    return new vscode.Hover(content, range);
+                }
+            }
             if (!definition) {
                 // Literal conversion remains useful even when the register layout is ambiguous.
                 const content = this.generateHoverContent(value, numberMatch.text);
