@@ -36,6 +36,20 @@ import { registerWhatsNew, resolveChangelogUri } from './whatsNew';
 import { registerUpdateService } from './updateService';
 import { stripUtf8Bom } from './jsonEditorUtils';
 import { t } from './i18n';
+import {
+    SENSOR_EXAMPLE_ACTION_ID,
+    SENSOR_EXAMPLE_DIR,
+    checkPython,
+    planSensorExampleInstall,
+    readSensorExampleSource,
+    sensorExampleFileStateOnDisk,
+    sensorExamplePythonCommand,
+    serializeActionsLike,
+    type PythonCheck,
+    type SensorExamplePlan,
+    type SensorExampleSource,
+    type VersionProbe,
+} from './sensorExample';
 import { plainNotificationText } from './notificationText';
 import { runWithRegexBudget } from './regexBudget';
 import { RegexJobCancelledError, applyDiagnosticMatchersOffThread, applyOutputCaptureOffThread, startRegexWorkerPool, shutdownRegexWorkerPool, type RegexJobCancellation } from './regexWorkerClient';
@@ -11045,6 +11059,223 @@ function registerWorkspaceFileWatchers(relativePath: string, callback: () => voi
     });
 }
 
+export interface StartSensorExampleOptions {
+    /** 테스트에서 Python 확인을 대신한다. */
+    pythonProbe?: VersionProbe;
+}
+
+export interface StartSensorExampleResult {
+    status: 'cancelled' | 'failed' | 'added' | 'present';
+    actionId?: string;
+    directory?: string;
+    python?: PythonCheck;
+}
+
+function describePythonCheck(python: PythonCheck): string {
+    if (python.status === 'ok') {
+        return t(
+            `Build·Verify 단계는 '${python.command}'(Python ${python.version})로 실행합니다.`,
+            `The Build and Verify steps run with '${python.command}' (Python ${python.version}).`
+        );
+    }
+    const reason = python.status === 'missing'
+        ? t(`'${python.command}' 명령을 찾지 못했습니다`, `'${python.command}' was not found`)
+        : python.status === 'notPython3'
+            ? t(`'${python.command}'이(가) Python 3가 아닙니다(${python.detail})`, `'${python.command}' is not Python 3 (${python.detail})`)
+            : t(`'${python.command} --version' 확인에 실패했습니다(${python.detail})`, `'${python.command} --version' failed (${python.detail})`);
+    return t(
+        `Build·Verify 단계는 Python 3 표준 라이브러리로 이미지를 만들고 검증하므로 실행에 Python 3가 필요합니다. ${reason}. `
+        + 'Python 3를 설치해 PATH에 두거나, 추가한 뒤 actions.json에서 Build·Verify의 command를 Python 3 실행 파일 경로로 바꾸세요. '
+        + '미리보기는 Python 없이도 볼 수 있습니다.',
+        `The Build and Verify steps create and check the image with the Python 3 standard library, so running them needs Python 3. ${reason}. `
+        + 'Install Python 3 and put it on PATH, or after adding the example change the Build and Verify command in actions.json to the path of a Python 3 executable. '
+        + 'The preview works without Python.'
+    );
+}
+
+/**
+ * Actions 빈 화면의 *센서 예제로 시작*. 설치본에 실린 `examples/sensor_pipeline`을 워크스페이스에
+ * 복사하고 `.vscode/actions.json`에 병합한 뒤 실행 미리보기를 연다. 사용자 파일은 덮어쓰지 않는다:
+ * 내용이 다른 파일이 있으면 다음 폴더(`-2`…)에, 다른 소스가 쓰는 ID면 다음 ID로 넣는다.
+ * 무엇을 쓰는지와 Python 필요 여부는 쓰기 전에 모달로 확인받는다.
+ */
+async function startSensorExample(
+    context: vscode.ExtensionContext,
+    mainViewProvider: MainViewProvider,
+    historyProvider: HistoryProvider,
+    options: StartSensorExampleOptions = {}
+): Promise<StartSensorExampleResult> {
+    const folder = await pickWorkspaceFolderForCommand(
+        t('센서 예제를 넣을 워크스페이스 폴더를 선택하세요', 'Select the workspace folder to add the sensor example to')
+    );
+    if (!folder) { return { status: 'cancelled' }; }
+    const workspaceFolder = folder.uri.fsPath;
+
+    let source: SensorExampleSource;
+    try {
+        source = readSensorExampleSource(context.extensionPath);
+    } catch (error: any) {
+        vscode.window.showErrorMessage(t(
+            `확장에 포함된 센서 예제를 읽지 못했습니다: ${error.message}`,
+            `Could not read the sensor example bundled with the extension: ${error.message}`
+        ));
+        return { status: 'failed' };
+    }
+
+    let sources: WizardActionSources;
+    try {
+        sources = loadWizardActionSources(context, folder);
+    } catch (error: any) {
+        const openLabel = t('actions.json 열기', 'Open actions.json');
+        const actionsPath = path.join(workspaceFolder, '.vscode', 'actions.json');
+        const pick = await vscode.window.showErrorMessage(t(
+            `actions.json을 읽을 수 없어 예제를 추가하지 않았습니다. 파일을 고친 뒤 다시 시도하세요. ${error.message}`,
+            `The example was not added because actions.json could not be read. Fix the file and try again. ${error.message}`
+        ), ...(fs.existsSync(actionsPath) ? [openLabel] : []));
+        if (pick === openLabel) {
+            await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(actionsPath));
+        }
+        return { status: 'failed' };
+    }
+
+    let plan: SensorExamplePlan;
+    try {
+        plan = planSensorExampleInstall({
+            source,
+            workspaceActions: sources.workspaceActions,
+            takenIds: collectTakenActionIds(sources.otherSources),
+            fileState: sensorExampleFileStateOnDisk(workspaceFolder),
+        });
+    } catch (error: any) {
+        vscode.window.showErrorMessage(t(`센서 예제를 넣을 위치를 정하지 못했습니다: ${error.message}`, `Could not choose where to add the sensor example: ${error.message}`));
+        return { status: 'failed' };
+    }
+
+    const pythonCommand = sensorExamplePythonCommand(plan.action, process.platform)
+        ?? (process.platform === 'win32' ? 'python' : 'python3');
+    const python = await checkPython(pythonCommand, options.pythonProbe);
+
+    const fileNames = source.files.size > 0 ? [...source.files.keys()].join(', ') : '';
+    const details: string[] = [];
+    details.push(plan.filesToWrite.length > 0
+        ? t(`${plan.directory}/에 ${fileNames}을(를) 복사합니다.`, `Copy ${fileNames} to ${plan.directory}/.`)
+        : t(`${plan.directory}/에 같은 예제 파일이 있어 그대로 사용합니다.`, `${plan.directory}/ already has the same example files; they are reused.`));
+    if (plan.directory !== SENSOR_EXAMPLE_DIR) {
+        details.push(t(
+            `${SENSOR_EXAMPLE_DIR}/에 내용이 다른 파일이 있어 덮어쓰지 않고 ${plan.directory}/를 사용합니다.`,
+            `${SENSOR_EXAMPLE_DIR}/ has files with different content, so ${plan.directory}/ is used instead of overwriting them.`
+        ));
+    }
+    if (plan.actionAlreadyPresent) {
+        details.push(t(
+            `같은 내용의 액션 '${plan.actionId}'이(가) 이미 있어 actions.json은 바꾸지 않습니다.`,
+            `The same action '${plan.actionId}' already exists, so actions.json is not changed.`
+        ));
+    } else {
+        details.push(sources.workspaceActions.length > 0
+            ? t(
+                `.vscode/actions.json의 기존 항목 ${sources.workspaceActions.length}개는 그대로 두고 맨 끝에 '${plan.actionId}' 액션을 추가합니다.`,
+                `Keep the ${sources.workspaceActions.length} existing item(s) in .vscode/actions.json and append the '${plan.actionId}' action.`
+            )
+            : t(`.vscode/actions.json에 '${plan.actionId}' 액션을 추가합니다.`, `Add the '${plan.actionId}' action to .vscode/actions.json.`));
+        if (plan.actionId !== SENSOR_EXAMPLE_ACTION_ID) {
+            details.push(t(
+                `ID '${SENSOR_EXAMPLE_ACTION_ID}'은(는) 다른 액션이 쓰고 있어 '${plan.actionId}'(으)로 추가합니다.`,
+                `The ID '${SENSOR_EXAMPLE_ACTION_ID}' is used by another action, so '${plan.actionId}' is used.`
+            ));
+        }
+    }
+    details.push(describePythonCheck(python));
+    details.push(t(
+        '추가한 뒤 실행 미리보기를 엽니다. 실행하면 결과가 History에 기록되고 실행 보고서에서 확인할 수 있습니다.',
+        'After adding, the run preview opens. When you run it, the result is recorded in History and can be checked in the run report.'
+    ));
+
+    const nothingToWrite = plan.actionAlreadyPresent && plan.filesToWrite.length === 0;
+    const proceedLabel = nothingToWrite ? t('미리보기 열기', 'Open Preview') : t('추가하고 미리보기', 'Add and Preview');
+    const show = python.status === 'ok' ? vscode.window.showInformationMessage : vscode.window.showWarningMessage;
+    const choice = await show(
+        t('센서 이미지 예제(Build → Verify → ZIP)를 이 워크스페이스에서 시작할까요?', 'Start the sensor image example (Build → Verify → ZIP) in this workspace?'),
+        { modal: true, detail: details.join('\n\n') },
+        proceedLabel
+    );
+    if (choice !== proceedLabel) { return { status: 'cancelled', python }; }
+
+    if (!plan.actionAlreadyPresent && !actionsFileUnchangedSince(sources.workspaceActionsPath, sources.workspaceActionsContent)) {
+        vscode.window.showWarningMessage(t(
+            '확인하는 동안 actions.json이 바뀌어 예제를 추가하지 않았습니다. 다시 실행하세요.',
+            'actions.json changed while you were confirming, so the example was not added. Run the command again.'
+        ));
+        return { status: 'failed', python };
+    }
+    try {
+        for (const file of plan.filesToWrite) {
+            const target = path.join(workspaceFolder, ...file.relativePath.split('/'));
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            try {
+                // 'wx': 확인 뒤에 생긴 파일도 덮어쓰지 않는다.
+                fs.writeFileSync(target, file.content, { encoding: 'utf8', flag: 'wx' });
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'EEXIST'
+                    || sensorExampleFileStateOnDisk(workspaceFolder)(file.relativePath, file.content) !== 'same') {
+                    throw error;
+                }
+            }
+        }
+        if (!plan.actionAlreadyPresent) {
+            fs.mkdirSync(path.dirname(sources.workspaceActionsPath), { recursive: true });
+            fs.writeFileSync(sources.workspaceActionsPath, serializeActionsLike(sources.workspaceActionsContent, plan.merged), 'utf8');
+        }
+    } catch (error: any) {
+        vscode.window.showErrorMessage(t(`센서 예제를 추가하지 못했습니다: ${error.message}`, `Could not add the sensor example: ${error.message}`));
+        return { status: 'failed', python };
+    }
+
+    refreshActionsAndCommands(context, mainViewProvider);
+    await vscode.commands.executeCommand('taskhub.previewAction', { id: plan.actionId });
+    void offerSensorExampleRun(plan, python, workspaceFolder, historyProvider);
+    return { status: plan.actionAlreadyPresent ? 'present' : 'added', actionId: plan.actionId, directory: plan.directory, python };
+}
+
+/** 미리보기 다음 단계: 실행 → 결과(보고서·결과 폴더) 확인. 실패는 실행의 실패 알림이 보고서로 잇는다. */
+async function offerSensorExampleRun(
+    plan: SensorExamplePlan,
+    python: PythonCheck,
+    workspaceFolder: string,
+    historyProvider: HistoryProvider
+): Promise<void> {
+    const runLabel = t('실행', 'Run');
+    const openLabel = t('정의 열기', 'Open Definition');
+    const pythonNote = python.status === 'ok'
+        ? ''
+        : t(' Python 3를 확인하지 못했으므로 먼저 준비하세요.', ' Python 3 was not found; set it up first.');
+    const pick = await vscode.window.showInformationMessage(t(
+        `센서 예제 '${plan.actionId}'을(를) 준비했습니다. 출력 패널의 미리보기에서 실행할 명령과 만들 파일을 확인한 뒤 실행하세요. 결과는 ${plan.directory}/build/에 저장됩니다.${pythonNote}`,
+        `The sensor example '${plan.actionId}' is ready. Check the commands and files in the preview in the Output panel, then run it. Results are saved in ${plan.directory}/build/.${pythonNote}`
+    ), runLabel, openLabel);
+    if (pick === openLabel) {
+        await openActionDefinition(plan.actionId, workspaceFolder);
+        return;
+    }
+    if (pick !== runLabel) { return; }
+    const startedAt = Date.now();
+    await vscode.commands.executeCommand('taskhub.executeAction', { id: plan.actionId });
+    const entry = historyProvider.getHistory()
+        .find(item => item.actionId === plan.actionId && item.timestamp >= startedAt - 1000);
+    if (!entry || entry.status !== 'success') { return; }
+    const reportLabel = t('실행 보고서 보기', 'View Run Report');
+    const revealLabel = t('결과 폴더 보기', 'Reveal Results');
+    const next = await vscode.window.showInformationMessage(t(
+        `센서 예제 실행을 마쳤습니다. 보고서에서 태스크별 출력과 만든 ZIP을, ${plan.directory}/build/에서 결과 파일을 확인하세요.`,
+        `The sensor example finished. Check each task's output and the created ZIP in the report, and the result files in ${plan.directory}/build/.`
+    ), reportLabel, revealLabel);
+    if (next === reportLabel) {
+        await showActionRunReport(entry);
+    } else if (next === revealLabel) {
+        await vscode.commands.executeCommand('revealInExplorer', vscode.Uri.file(path.join(workspaceFolder, ...plan.directory.split('/'), 'build')));
+    }
+}
+
 async function pickWorkspaceFolderForCommand(placeHolder: string): Promise<vscode.WorkspaceFolder | undefined> {
     const folders = vscode.workspace.workspaceFolders;
     if (!folders || folders.length === 0) {
@@ -13555,6 +13786,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         const itemCount = actionItem.children ? countActionItems(actionItem) : 1;
         vscode.window.showInformationMessage(t(`'${actionItem.title}' (${itemCount}개 항목)을 ${path.basename(saveUri.fsPath)}로 내보냈습니다.`, `Exported '${actionItem.title}' (${itemCount} item(s)) to ${path.basename(saveUri.fsPath)}`));
     }));
+
+    context.subscriptions.push(vscode.commands.registerCommand('taskhub.startSensorExample', (options?: StartSensorExampleOptions) =>
+        startSensorExample(context, mainViewProvider, historyProvider, options && typeof options === 'object' ? options : {})
+    ));
 
     context.subscriptions.push(vscode.commands.registerCommand('taskhub.importActions', async () => {
         const targetFolder = await pickWorkspaceFolderForCommand(
