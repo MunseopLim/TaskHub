@@ -2148,6 +2148,10 @@ suite('JsonEditorUtils Test Suite', () => {
                 action.run(h);
                 const rows = h.state().data.rows as Record<string, unknown>[];
                 assert.ok(rows.some(row => row.a === 'typed'), `${action.name} 가 활성 셀의 입력을 버렸다: ${JSON.stringify(rows)}`);
+                if (action.name === '드래그 정렬') {
+                    // commit 의 재렌더가 끌던 행을 갈아치우면 drop 이 무시되어 입력만 남고 행은 그대로다.
+                    assert.deepStrictEqual(rows.map(row => row.a), ['second', 'typed'], '편집 중 드래그가 행을 옮기지 않았다');
+                }
             });
         }
 

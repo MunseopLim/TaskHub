@@ -3605,11 +3605,19 @@ export function getWebviewContent(
 
         // Drag and drop reorder
         let dragSrcIdx = null;
+        // dragstart 에서 commit 하며 표를 다시 그리면 끌던 tr 이 문서에서 빠져
+        // 브라우저가 드래그를 취소하고, 새 배선의 dragSrcIdx 는 null 이라 drop 도
+        // 무시된다. 그래서 commit 의 재렌더만 drop(자체 재렌더) / dragend 로 미룬다.
+        let dragRenderPending = false;
         document.querySelectorAll('tr[data-drag-row]').forEach(tr => {
             tr.addEventListener('dragstart', (e) => {
-                if (!commitActiveCellOrAbort()) {
-                    e.preventDefault();
-                    return;
+                const editingTd = document.querySelector('td.editing');
+                if (editingTd) {
+                    if (!commitCell(editingTd, { deferRender: true })) {
+                        e.preventDefault();
+                        return;
+                    }
+                    dragRenderPending = true;
                 }
                 dragSrcIdx = parseInt(tr.dataset.dragRow);
                 tr.classList.add('dragging');
@@ -3621,6 +3629,11 @@ export function getWebviewContent(
                     el.classList.remove('drag-over-top', 'drag-over-bottom');
                 });
                 dragSrcIdx = null;
+                if (dragRenderPending) {
+                    dragRenderPending = false;
+                    // drop 이 이미 다시 그렸으면 이 tr 은 detach 되어 있다.
+                    if (tr.isConnected) { renderTable(); }
+                }
             });
             tr.addEventListener('dragover', (e) => {
                 e.preventDefault();
@@ -3663,7 +3676,7 @@ export function getWebviewContent(
      *   중단해야 데이터가 stale 상태로 저장되거나 두 셀이 동시에 편집
      *   상태가 되는 것을 방지할 수 있다.
      */
-    function commitCell(td) {
+    function commitCell(td, options) {
         if (!td || !td.classList.contains('editing')) { return true; }
         const rowIdx = parseInt(td.dataset.row);
         const col = td.dataset.col;
@@ -3748,6 +3761,8 @@ export function getWebviewContent(
         if (changed) {
             pushHistory();
         }
+        // 행 드래그는 원본 tr 을 살려 둬야 해서 재렌더를 호출자가 맡는다.
+        if (options && options.deferRender) { return true; }
         renderTable();
         return true;
     }
