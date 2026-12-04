@@ -2,13 +2,13 @@ import * as path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { unzipLocations } from '../archiveTaskPaths';
 import { createZipArchive, extractZipArchive } from '../archiveUtils';
-import { attachPipelineTaskIds, buildBuiltinVariableContext, redactSensitiveBuiltinVariables } from '../builtinVariables';
+import { attachPipelineTaskIds, BUILTIN_VARIABLE_NAMES, buildBuiltinVariableContext, redactSensitiveBuiltinVariables } from '../builtinVariables';
 import { applyDiagnosticMatchers } from '../diagnosticMatcher';
 import { applyOutputCapture, buildForEachValue, buildTaskGraph, expandArgTemplate, formatConditionNotMet, isCredentialEnvName, maskSecretText, secretRanges, formatGraphIssue,
     getCommandString, inferTaskDependencies, INTERACTIVE_TASK_TYPES, interpolateCommandPreservingTokens,
     interpolatePipelineVariables, interpolateToolValue, materializeSwitchBranchTask, PipelineBuiltinUnavailableError,
-    quickPickUsesItemsFromCommand, resolveForEachItems, resolveTaskWorkingDirectory,
-    taskReferencesSensitiveBuiltin, validateTaskGraph, writeWorkspaceFileSync } from '../pipelineUtils';
+    parseReferenceAlternatives, quickPickUsesItemsFromCommand, resolveForEachItems, resolveTaskWorkingDirectory,
+    taskReferencesSensitiveBuiltin, validateTaskGraph, walkInterpolatedTaskStrings, writeWorkspaceFileSync } from '../pipelineUtils';
 import { runPipelineEngine, type PipelineTaskAttempt } from '../pipelineEngine';
 import { mergeProcessEnvironment } from '../processEnvironment';
 import { parsePickLines } from '../quickPickValues';
@@ -16,7 +16,7 @@ import { ActionRunLogCollector, directTaskArtifact, runLogArtifactPath, type Act
 import type { ActionItem, Action, Task } from '../schema';
 import { aggregateForEachResults, transformString, writeTaskFile } from '../taskValues';
 import { TaskHubError } from './errors';
-import { inputResult, missingInput, type Inputs } from './inputs';
+import { inputResult, missingInput, requiredBeforeRun, type Inputs } from './inputs';
 import { t } from './language';
 import { ProcessFailure, ProcessInterrupted, runProcess, type OutputListener, type ProcessStreams } from './process';
 
@@ -44,6 +44,55 @@ export function executionIssues(tasks: Task[]): string[] {
         if (reason) { issues.push(t(`${task.id}: 독립 실행에서 지원하지 않는 설정 ${reason}`, `${task.id}: unsupported in standalone execution: ${reason}`)); }
     }
     return issues;
+}
+
+/** Built-ins only an editor provides. Without a task of the same name, standalone execution cannot resolve them. */
+const IDE_ONLY_BUILTINS: ReadonlySet<string> = new Set(BUILTIN_VARIABLE_NAMES.filter(name => name !== 'workspaceFolder' && name !== 'extensionPath'));
+
+/**
+ * References to IDE-only built-ins (`${file}`, `${selectedText}`, ...) whose every `??` alternative needs an
+ * editor. Such a task fails when it runs; unlike {@link executionIssues} this does not refuse the whole run,
+ * because a condition or `continueOnError` may still let the action finish.
+ */
+export function ideOnlyReferences(tasks: Task[]): string[] {
+    const ids = new Set(tasks.map(task => task.id));
+    const issues: string[] = [];
+    for (const task of tasks) {
+        const names = new Set<string>();
+        for (const text of walkInterpolatedTaskStrings(task)) {
+            for (const match of text.matchAll(/\$\{([^}]+)\}/g)) {
+                const alternatives = parseReferenceAlternatives(match[1] ?? '');
+                if (alternatives.length && alternatives.every(alt => alt.key === undefined && IDE_ONLY_BUILTINS.has(alt.head) && !ids.has(alt.head))) {
+                    for (const alt of alternatives) { names.add(alt.head); }
+                }
+            }
+        }
+        for (const name of names) {
+            issues.push(t(`${task.id}: 독립 실행에서는 IDE 내장 변수 \${${name}}를 사용할 수 없습니다.`,
+                `${task.id}: IDE built-in variable \${${name}} is unavailable in standalone execution.`));
+        }
+    }
+    return issues;
+}
+
+/**
+ * The checks made before any task starts: settings standalone execution refuses, input keys that name no
+ * interactive task, and inputs that unconditional first tasks need. Returns the graph the run uses.
+ */
+export function preflightRun(tasks: Task[], inputs: Inputs) {
+    const issues = executionIssues(tasks);
+    if (issues.length) { throw new TaskHubError(2, issues.join('\n')); }
+    const graph = buildTaskGraph(tasks);
+    const interactiveIds = new Set(tasks.filter(task => INTERACTIVE_TASK_TYPES.has(task.type)).map(task => task.id));
+    if (Object.keys(inputs).some(id => !interactiveIds.has(id))) {
+        throw new TaskHubError(2, t('알 수 없는 입력 태스크 ID입니다.', 'Unknown input task ID.'));
+    }
+    for (const task of tasks) {
+        if (interactiveIds.has(task.id) && requiredBeforeRun(task, graph) && !Object.hasOwn(inputs, task.id)) {
+            throw missingInput(task);
+        }
+    }
+    return graph;
 }
 
 interface Execution {
@@ -103,8 +152,11 @@ function commandLogOutput(streams: ProcessStreams, exec: Execution): TaskRunLogO
         : notCaptured();
 }
 
-/** Receives command output for a console, whole lines at a time with known secrets masked. */
-export type ConsoleListener = (text: string, stream: 'stdout' | 'stderr', taskId: string) => void;
+/**
+ * Receives command output for a console, whole lines at a time with known secrets masked.
+ * `sensitive` is set for a task whose run log hides its output (a password, environment built-in or derived value).
+ */
+export type ConsoleListener = (text: string, stream: 'stdout' | 'stderr', taskId: string, sensitive: boolean) => void;
 
 /** Shorter secrets are not masked in live output; run logs still treat output containing them as sensitive. */
 const CONSOLE_MASK_MIN_LENGTH = 4;
@@ -128,7 +180,7 @@ function consoleOutput(exec: Execution, taskId: string): { listener: OutputListe
     const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
     const secrets = () => [...exec.secrets].map(secret => secret.trim()).filter(value => value.length >= CONSOLE_MASK_MIN_LENGTH);
     const send = (stream: 'stdout' | 'stderr', raw: string, values: string[]) => {
-        if (raw) { target(maskSecretText(raw, values, SECRET_PLACEHOLDER, CONSOLE_MASK_MIN_LENGTH), stream, taskId); }
+        if (raw) { target(maskSecretText(raw, values, SECRET_PLACEHOLDER, CONSOLE_MASK_MIN_LENGTH), stream, taskId, exec.sensitive); }
     };
     const release = (stream: 'stdout' | 'stderr', raw: string, final: boolean) => {
         const values = secrets();
@@ -375,19 +427,8 @@ const TOTAL_RESULT_LIMIT = 64 * 1024 * 1024;
 export async function runPipeline(item: Runnable, root: string, extensionPath: string, inputs: Inputs,
     signal: AbortSignal, captureOutput: boolean, onOutput?: ConsoleListener, source?: ActionRunLogSource) {
     const tasks = item.action.tasks;
-    const issues = executionIssues(tasks);
-    if (issues.length) { throw new TaskHubError(2, issues.join('\n')); }
-    const graph = buildTaskGraph(tasks);
+    const graph = preflightRun(tasks, inputs);
     const ids = new Set(graph.order);
-    const interactiveIds = new Set(tasks.filter(task => INTERACTIVE_TASK_TYPES.has(task.type)).map(task => task.id));
-    if (Object.keys(inputs).some(id => !interactiveIds.has(id))) {
-        throw new TaskHubError(2, t('알 수 없는 입력 태스크 ID입니다.', 'Unknown input task ID.'));
-    }
-    for (const task of tasks) {
-        if (interactiveIds.has(task.id) && !task.when && graph.nodes.get(task.id)!.inferredDeps.size === 0 && !Object.hasOwn(inputs, task.id)) {
-            throw missingInput(task);
-        }
-    }
     const secrets = new Set<string>();
     addCredentialValues(secrets, process.env);
     for (const task of tasks) {

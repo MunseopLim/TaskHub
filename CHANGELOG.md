@@ -15,6 +15,13 @@
 - 업데이트 안내의 제목과 내용도 이 기록에서 가져온다. 별도 요약 파일이나 같은 내용을 반복한 설명을 만들지 않는다.
 -->
 
+## [0.9.16] - 2026-12-05
+
+### 추가 — CLI·MCP preview 입력 점검과 MCP 백그라운드 실행
+
+- CLI `preview`에 `--input`·`--inputs-file`을, MCP `preview_action`에 `inputs`를 주면 실행 전에 입력을 점검합니다. `run`과 같은 규칙으로 필수 입력 누락·고정 선택지 불일치·형식 오류·VS Code 전용 단계를 알려 주고, 앞 단계 출력에 따라 정해지는 값은 **실행 시 결정**으로 표시합니다. 비밀번호 입력값은 `***`로 가리고, 문제가 있으면 종료 코드 2로 끝납니다. 입력을 주지 않으면 기존 미리보기와 같습니다. [Standalone CLI](docs/features.md#실행과-로그)
+- MCP에 `start_action`·`get_run_status`·`wait_run`·`read_run_output`·`cancel_run`을 추가했습니다. 에이전트가 오래 걸리는 빌드·테스트 액션을 시작해 두고 다른 일을 하다가 결과를 받을 수 있습니다. 실행은 MCP 서버 안에서만 유지되고(서버당 동시 4건) 서버가 끝나면 취소됩니다. 끝난 실행은 `run_action`과 같은 실행 로그로 남아 History와 `logs`에서 이어 볼 수 있습니다. [Stdio MCP](docs/features.md#stdio-mcp)
+
 ## [0.9.15] - 2026-12-05
 
 ### 추가 — 빈 Actions 화면에서 센서 예제로 시작

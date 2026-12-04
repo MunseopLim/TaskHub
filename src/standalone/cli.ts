@@ -10,6 +10,7 @@ import { t } from './language';
 const usage = `taskhub <list | doctor [ACTION] | preview ACTION | run ACTION | history | logs RUN_ID | mcp>
   [--workspace DIR] [--actions FILE] [--preset FILE] [--json]
   run: [--trust] [--input TASK_ID=VALUE]... [--inputs-file FILE|-] [--non-interactive] [--capture-output]
+  preview: [--input TASK_ID=VALUE]... [--inputs-file FILE|-]
   history: [--limit N]
   mcp: [--trust] [--capture-output]`;
 
@@ -105,7 +106,7 @@ async function main(argv: string[]): Promise<void> {
         if (values.help) { process.stdout.write(usage + '\n'); return; }
         if (!['list', 'doctor', 'preview', 'run', 'history', 'logs', 'mcp'].includes(command) ||
             (command === 'doctor' ? positionals.length > 2 : positionals.length !== (['run', 'preview', 'logs'].includes(command) ? 2 : 1)) ||
-            ((values['inputs-file'] !== undefined || values.input !== undefined) && command !== 'run') ||
+            ((values['inputs-file'] !== undefined || values.input !== undefined) && command !== 'run' && command !== 'preview') ||
             (values.limit !== undefined && command !== 'history')) {
             throw new TaskHubError(2, usage);
         }
@@ -131,10 +132,14 @@ async function main(argv: string[]): Promise<void> {
                 if (validation?.valid === false || findings.some(f => f.severity === 'error')) { process.exitCode = 2; }
                 break;
             }
-            case 'preview':
-                result = workspace.preview(id);
+            case 'preview': {
+                // Inputs are checked only when given; without them preview stays the plain report.
+                const given = values['inputs-file'] !== undefined || values.input !== undefined;
+                result = workspace.preview(id, given ? applyInputPairs(await readInputs(values['inputs-file'], abort.signal), values.input) : undefined);
                 display = result.report;
+                if (result.inputCheck?.ready === false) { process.exitCode = 2; }
                 break;
+            }
             case 'run':
                 workspace.requireTrust();
                 // Command output is shown live as in the extension's terminal; `--json` keeps stdout to one JSON document.
