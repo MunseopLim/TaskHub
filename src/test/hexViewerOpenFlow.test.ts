@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
-    HEX_READY_FALLBACK_MS, HexEditorProvider, hexPanelRegistry, openHexFromClipboard, openHexViewerFile,
+    HEX_READY_FALLBACK_MS, HEX_VIEWER_MAX_FILE_SIZE, HexEditorProvider, hexPanelRegistry, openHexFromClipboard, openHexViewerFile,
     requestHexContextCopy, resetHexClipboardMemoryForTest, validateHexViewerSelection,
 } from '../hexViewer';
 
@@ -94,6 +94,7 @@ suite('Hex Viewer 진입점 (openHexViewerFile)', () => {
         let disposeHandler: (() => void) | undefined;
         let disposed = false;
         let revealError: Error | undefined;
+        const viewStateHandlers = new Set<() => void>();
         const sendMessage = (message: any) => {
             for (const handler of Array.from(messageHandlers)) {
                 handler(message);
@@ -139,6 +140,11 @@ suite('Hex Viewer 진입점 (openHexViewerFile)', () => {
                         if (disposeHandler === handler) { disposeHandler = undefined; }
                     }
                 };
+            },
+            visible: true,
+            onDidChangeViewState: (handler: () => void) => {
+                viewStateHandlers.add(handler);
+                return { dispose() { viewStateHandlers.delete(handler); } };
             },
             dispose: () => {
                 if (disposed) { return; }
@@ -849,6 +855,184 @@ suite('Hex Viewer 진입점 (openHexViewerFile)', () => {
             'Go-to 경로에 inclusive 시작·끝 범위를 함께 전달해야 한다');
     });
 
+    suite('파일 범위만 읽기 (Memory Map 바이트 보기)', () => {
+        let originalWarning: typeof vscode.window.showWarningMessage;
+        const warnings: Array<{ message: string; items: string[] }> = [];
+        let pickWarningItem: string | undefined;
+
+        setup(() => {
+            originalWarning = vscode.window.showWarningMessage;
+            warnings.length = 0;
+            pickWarningItem = undefined;
+            (vscode.window as any).showWarningMessage = (message: string, ...items: string[]) => {
+                warnings.push({ message, items });
+                return Promise.resolve(pickWarningItem);
+            };
+        });
+        teardown(() => {
+            (vscode.window as any).showWarningMessage = originalWarning;
+        });
+
+        /** Hex Viewer 파일 한도보다 큰 희소 파일. 디스크를 거의 쓰지 않는다. */
+        function writeLargeSparseElf(name: string, offset: number, bytes: number[]): string {
+            const filePath = path.join(tempDir, name);
+            const fd = fs.openSync(filePath, 'w');
+            try {
+                fs.ftruncateSync(fd, HEX_VIEWER_MAX_FILE_SIZE + 10 * 1024 * 1024);
+                fs.writeSync(fd, Buffer.from(bytes), 0, bytes.length, offset);
+            } finally {
+                fs.closeSync(fd);
+            }
+            return filePath;
+        }
+
+        function fingerprint(filePath: string) {
+            const stat = fs.statSync(filePath);
+            return { size: stat.size, mtimeMs: stat.mtimeMs };
+        }
+
+        test('Hex Viewer 파일 한도보다 큰 ELF에서도 선택한 범위만 읽어 연다', async () => {
+            const fake = installFakePanel();
+            const offset = HEX_VIEWER_MAX_FILE_SIZE + 0x1234;
+            const filePath = writeLargeSparseElf('large.elf', offset, [0xde, 0xad, 0xbe, 0xef]);
+
+            const ok = await openHexViewerFile(createContext(), filePath, {
+                forceBinary: true,
+                fileRange: { offset, length: 4, label: 'big_symbol', expectedSource: fingerprint(filePath) },
+            });
+
+            assert.strictEqual(ok, true, `열기에 실패했다: ${shownErrors.join(' / ')}`);
+            fake.sendReady();
+            assert.strictEqual(fake.posted.length, 1);
+            assert.deepStrictEqual(Array.from(fake.posted[0].data), [0xde, 0xad, 0xbe, 0xef],
+                '파일 전체가 아니라 그 범위의 바이트만 보내야 한다');
+            assert.deepStrictEqual(fake.posted[0].initialSelection, { startOffset: 0, endOffset: 3 });
+            const html = hexPanelRegistry.getHtml(filePath) ?? '';
+            const start = `0x${offset.toString(16).toUpperCase().padStart(8, '0')}`;
+            const end = `0x${(offset + 3).toString(16).toUpperCase().padStart(8, '0')}`;
+            assert.ok(html.includes(`id="hexRangeNote"`), '범위 안내가 없다');
+            assert.ok(html.includes(start) && html.includes(end), '범위의 파일 오프셋을 표시해야 한다');
+            assert.ok(html.includes('big_symbol'), '범위 이름을 표시해야 한다');
+            assert.ok(hexPanelRegistry.isRangeView(filePath));
+        });
+
+        test('같은 파일을 전체로 열 때는 여전히 Hex Viewer 파일 한도를 적용한다', async () => {
+            installFakePanel();
+            const filePath = writeLargeSparseElf('large-full.elf', 16, [1]);
+            const ok = await openHexViewerFile(createContext(), filePath, { forceBinary: true });
+            assert.strictEqual(ok, false);
+            assert.ok(shownErrors.some(message => /limit|한도/.test(message)));
+        });
+
+        test('범위 계산 뒤 ELF가 바뀌었으면 읽지 않고 새로 고침을 안내한다', async () => {
+            const fake = installFakePanel();
+            const filePath = path.join(tempDir, 'rebuilt.elf');
+            fs.writeFileSync(filePath, Buffer.alloc(64, 0x11));
+            const before = fingerprint(filePath);
+            fs.writeFileSync(filePath, Buffer.alloc(80, 0x22));
+            let refreshRequests = 0;
+            pickWarningItem = undefined;
+
+            const ok = await openHexViewerFile(createContext(), filePath, {
+                forceBinary: true,
+                fileRange: {
+                    offset: 8, length: 4, expectedSource: before,
+                    onRequestSourceRefresh: () => { refreshRequests++; },
+                },
+            });
+
+            assert.strictEqual(ok, false, '낡은 offset으로 바이트를 읽으면 안 된다');
+            assert.ok(!fake.events.includes('create-panel'), '열지 못한 범위로 빈 패널을 만들었다');
+            assert.strictEqual(warnings.length, 1);
+            assert.match(warnings[0].message, /Refresh|새로 고/);
+            assert.strictEqual(warnings[0].items.length, 1, '새로 고침 버튼을 제공해야 한다');
+
+            pickWarningItem = warnings[0].items[0];
+            warnings.length = 0;
+            await openHexViewerFile(createContext(), filePath, {
+                forceBinary: true,
+                fileRange: { offset: 8, length: 4, expectedSource: before, onRequestSourceRefresh: () => { refreshRequests++; } },
+            });
+            await new Promise(resolve => setTimeout(resolve, 0));
+            assert.strictEqual(refreshRequests, 1, '새로 고침을 고르면 범위를 만든 쪽에 알려야 한다');
+        });
+
+        test('범위가 파일 끝을 넘거나 길이가 한도를 넘으면 열지 않는다', async () => {
+            const fake = installFakePanel();
+            const filePath = path.join(tempDir, 'short.elf');
+            fs.writeFileSync(filePath, Buffer.alloc(16));
+
+            assert.strictEqual(await openHexViewerFile(createContext(), filePath, {
+                forceBinary: true, fileRange: { offset: 12, length: 8 },
+            }), false);
+            assert.ok(shownErrors.some(message => /outside|벗어/.test(message)));
+
+            shownErrors.length = 0;
+            assert.strictEqual(await openHexViewerFile(createContext(), filePath, {
+                forceBinary: true, fileRange: { offset: 0, length: HEX_VIEWER_MAX_FILE_SIZE + 1 },
+            }), false);
+            assert.ok(shownErrors.some(message => /limit|한도/.test(message)));
+
+            for (const fileRange of [{ offset: -1, length: 1 }, { offset: 0, length: 0 }, { offset: 0.5, length: 1 }]) {
+                shownErrors.length = 0;
+                assert.strictEqual(await openHexViewerFile(createContext(), filePath, { forceBinary: true, fileRange }), false);
+                assert.ok(shownErrors.length > 0, `잘못된 범위를 조용히 넘겼다: ${JSON.stringify(fileRange)}`);
+            }
+            assert.strictEqual(await openHexViewerFile(createContext(), filePath, {
+                fileRange: { offset: 0, length: 1 },
+            } as any), false, 'raw binary 모드 없이 파일 범위를 쓸 수 없다');
+            assert.ok(!fake.events.includes('create-panel'));
+        });
+
+        test('연 뒤 ELF가 바뀌면 웹뷰에 한 번 안내하고, 안내의 새로 고침을 호출자에게 전달한다', async () => {
+            const fake = installFakePanel();
+            const filePath = path.join(tempDir, 'watched.elf');
+            fs.writeFileSync(filePath, Buffer.from([0, 1, 2, 3, 4, 5, 6, 7]));
+            let refreshRequests = 0;
+
+            assert.ok(await openHexViewerFile(createContext(), filePath, {
+                forceBinary: true,
+                fileRange: {
+                    offset: 2, length: 3, expectedSource: fingerprint(filePath),
+                    onRequestSourceRefresh: () => { refreshRequests++; },
+                },
+            }));
+            fake.sendReady();
+            const html = hexPanelRegistry.getHtml(filePath) ?? '';
+            assert.ok(html.includes('id="hexRangeStale"') && html.includes('hidden'), '변경 안내는 처음에 숨겨져 있어야 한다');
+            assert.ok(html.includes('id="hexRangeRefresh"'), '새로 고침 경로를 준 범위에는 버튼이 있어야 한다');
+            assert.strictEqual(await hexPanelRegistry.checkRangeSource(filePath), false, '바뀌지 않은 파일을 변경으로 보았다');
+
+            const later = new Date(Date.now() + 5000);
+            fs.writeFileSync(filePath, Buffer.from([9, 9, 9, 9, 9, 9, 9, 9, 9]));
+            fs.utimesSync(filePath, later, later);
+            assert.strictEqual(await hexPanelRegistry.checkRangeSource(filePath), true);
+            assert.strictEqual(await hexPanelRegistry.checkRangeSource(filePath), true);
+            const notices = fake.posted.filter(message => message.command === 'hexSourceChanged');
+            assert.strictEqual(notices.length, 1, '같은 변경을 반복해 알리면 안 된다');
+
+            fake.sendMessage({ command: 'refreshRangeSource' });
+            assert.strictEqual(refreshRequests, 1);
+
+            // 같은 파일을 전체로 다시 열면 범위 감시를 끝낸다.
+            assert.ok(await openHexViewerFile(createContext(), filePath, { forceBinary: true }));
+            assert.strictEqual(hexPanelRegistry.isRangeView(filePath), false);
+            assert.strictEqual(await hexPanelRegistry.checkRangeSource(filePath), false);
+        });
+
+        test('삭제된 원본도 변경으로 안내한다', async () => {
+            const fake = installFakePanel();
+            const filePath = path.join(tempDir, 'deleted.elf');
+            fs.writeFileSync(filePath, Buffer.from([1, 2, 3, 4]));
+            assert.ok(await openHexViewerFile(createContext(), filePath, {
+                forceBinary: true, fileRange: { offset: 0, length: 2 },
+            }));
+            fs.rmSync(filePath);
+            assert.strictEqual(await hexPanelRegistry.checkRangeSource(filePath), true);
+            assert.ok(fake.posted.some(message => message.command === 'hexSourceChanged'));
+        });
+    });
+
     test('처음 선택 범위가 파일 밖이면 패널을 만들지 않는다', async () => {
         const fake = installFakePanel();
         const filePath = path.join(tempDir, 'short.bin');
@@ -1452,7 +1636,8 @@ suite('Hex Viewer 진입점 (openHexViewerFile)', () => {
     test('레지스트리는 상태를 읽기만 하고 보낸 데이터를 보관하지 않는다', () => {
         assert.deepStrictEqual(
             Object.keys(hexPanelRegistry).sort(),
-            ['clear', 'getHtml', 'getTitle', 'has', 'size'],
+            // checkRangeSource·isRangeView 는 범위 모드 패널의 원본 상태(크기·수정 시각)만 본다.
+            ['checkRangeSource', 'clear', 'getHtml', 'getTitle', 'has', 'isRangeView', 'size'],
             '레지스트리에 새 표면이 생겼다 — 페이로드를 호스트에 쌓는 관찰자가 아닌지 확인하라'
         );
     });

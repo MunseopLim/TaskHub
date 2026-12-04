@@ -21,6 +21,19 @@ interface HexPanelState {
     panel: vscode.WebviewPanel;
     messageDisposable: vscode.Disposable | undefined;
     renderGeneration: number;
+    /** 파일 범위만 읽어 연 패널이면 원본 변경을 감시한다. 전체 파일을 다시 열면 비운다. */
+    rangeSource?: HexRangeSourceWatch;
+    /** 범위 모드에서 처음 쓸 때 한 번만 건다(패널 수명과 같다). */
+    viewStateDisposable?: vscode.Disposable;
+}
+
+/** 범위를 읽은 순간의 원본 파일 상태와 변경 감시. */
+interface HexRangeSourceWatch {
+    filePath: string;
+    fingerprint: HexViewerSourceFingerprint;
+    /** 같은 변경을 두 번 알리지 않는다. */
+    notified: boolean;
+    watcher?: vscode.Disposable;
 }
 
 /** standalone Hex Viewer 패널은 파일별로 하나씩 유지한다. */
@@ -90,6 +103,61 @@ function disposeHexPanelMessage(state: HexPanelState): void {
     disposable?.dispose();
 }
 
+function disposeHexRangeSource(state: HexPanelState): void {
+    const watcher = state.rangeSource?.watcher;
+    state.rangeSource = undefined;
+    try { watcher?.dispose(); } catch { /* 감시 해제는 best effort 다. */ }
+}
+
+function sameSourceFingerprint(stat: fs.Stats, fingerprint: HexViewerSourceFingerprint): boolean {
+    return stat.size === fingerprint.size && stat.mtimeMs === fingerprint.mtimeMs;
+}
+
+/**
+ * 범위 모드 패널의 원본이 읽은 뒤 바뀌었는지 확인하고, 바뀌었으면 웹뷰에 새로 고침 안내를 띄운다.
+ * 반환값은 변경 여부다(테스트가 감시 이벤트를 기다리지 않고 직접 확인한다).
+ */
+async function checkHexRangeSource(state: HexPanelState): Promise<boolean> {
+    const watch = state.rangeSource;
+    if (!watch) { return false; }
+    let changed: boolean;
+    try {
+        changed = !sameSourceFingerprint(await fs.promises.stat(watch.filePath), watch.fingerprint);
+    } catch {
+        // 삭제·이동도 변경이다. 화면의 바이트가 더는 현재 파일이 아니다.
+        changed = true;
+    }
+    if (!changed || state.rangeSource !== watch) { return changed; }
+    if (!watch.notified) {
+        watch.notified = true;
+        try {
+            void state.panel.webview.postMessage({ command: 'hexSourceChanged' });
+        } catch { /* 이미 닫힌 패널이면 알릴 곳이 없다. */ }
+    }
+    return true;
+}
+
+/** 원본 파일 경로를 glob 리터럴로 쓴다. 파일 이름의 `[`·`*` 등이 패턴으로 해석되지 않게 한다. */
+function escapeGlobLiteral(value: string): string {
+    return value.replace(/[[\]{}*?!]/g, '[$&]');
+}
+
+function watchHexRangeSource(state: HexPanelState, watch: HexRangeSourceWatch): void {
+    try {
+        const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(
+            vscode.Uri.file(path.dirname(watch.filePath)),
+            escapeGlobLiteral(path.basename(watch.filePath))
+        ));
+        const check = () => { void checkHexRangeSource(state); };
+        watcher.onDidChange(check);
+        watcher.onDidCreate(check);
+        watcher.onDidDelete(check);
+        watch.watcher = watcher;
+    } catch {
+        // 감시를 못 걸어도 탭을 다시 볼 때 확인한다.
+    }
+}
+
 /**
  * 파일별 패널 레지스트리 — **테스트용으로 노출한다** (Memory Map 의
  * `panelRegistry` 와 같은 형태).
@@ -108,9 +176,19 @@ export const hexPanelRegistry = {
     getHtml(filePath: string): string | undefined {
         return hexPanels.get(hexPanelKey(filePath))?.panel.webview.html;
     },
+    /** 파일 범위 모드 패널이면 그 원본의 변경 여부를 지금 확인한다(감시 이벤트를 기다리지 않는 테스트용). */
+    checkRangeSource(filePath: string): Promise<boolean> {
+        const state = hexPanels.get(hexPanelKey(filePath));
+        return state ? checkHexRangeSource(state) : Promise.resolve(false);
+    },
+    isRangeView(filePath: string): boolean {
+        return hexPanels.get(hexPanelKey(filePath))?.rangeSource !== undefined;
+    },
     clear(): void {
         for (const state of hexPanels.values()) {
             disposeHexPanelMessage(state);
+            disposeHexRangeSource(state);
+            state.viewStateDisposable?.dispose();
         }
         hexPanels.clear();
     },
@@ -388,17 +466,114 @@ export interface HexViewerSelection {
     endOffset: number;
 }
 
+/** 원본 파일의 크기·수정 시각. 범위 offset 을 계산한 시점의 파일인지 확인한다. */
+export interface HexViewerSourceFingerprint {
+    size: number;
+    mtimeMs: number;
+}
+
+/**
+ * 원본 파일에서 이 범위만 읽어 연다. Memory Map 의 **바이트 보기**가 쓴다.
+ *
+ * 파일 전체를 읽지 않으므로 Hex Viewer 의 파일 크기 한도(`HEX_VIEWER_MAX_FILE_SIZE`)보다 큰
+ * ELF 에서도 열 수 있다. 한도는 범위 길이에만 적용한다. 화면의 주소 열은 원본 파일 offset 이다.
+ */
+export interface HexViewerFileRange {
+    /** 원본 파일 offset(바이트). */
+    offset: number;
+    /** 읽을 바이트 수. 1 이상. */
+    length: number;
+    /** 범위 이름(심볼·섹션). 안내 문구에만 쓴다. */
+    label?: string;
+    /** 범위를 계산할 때의 원본 상태. 다르면 offset 이 낡았으므로 읽지 않는다. */
+    expectedSource?: HexViewerSourceFingerprint;
+    /** 원본이 바뀐 것을 안내한 뒤 사용자가 새로 고침을 고르면 부른다(예: Memory Map 새로 고침). */
+    onRequestSourceRefresh?: () => void;
+}
+
 export type HexViewerOpenOptions =
     | {
         /** Memory Map처럼 원본 컨테이너 파일의 byte offset을 볼 때 사용한다. */
         forceBinary: true;
         initialSelection?: HexViewerSelection;
+        fileRange?: never;
+    }
+    | {
+        forceBinary: true;
+        /** 파일 전체 대신 이 범위만 읽는다. 범위 전체를 처음 선택한다. */
+        fileRange: HexViewerFileRange;
+        initialSelection?: never;
     }
     | {
         forceBinary?: false;
         /** 파싱된 HEX/SREC 주소를 파일 offset으로 오인하지 않도록 binary 모드에서만 허용한다. */
         initialSelection?: never;
+        fileRange?: never;
     };
+
+/** 범위 읽기 중 원본이 계산 시점과 달라졌다. */
+class HexRangeSourceChangedError extends Error {
+    constructor() { super('Hex Viewer range source changed'); }
+}
+
+/** 요청한 범위가 현재 파일 끝을 넘는다. */
+class HexRangeOutsideFileError extends Error {
+    constructor(readonly fileSize: number) { super('Hex Viewer range is outside the file'); }
+}
+
+/** 범위가 정수·양수·길이 한도를 지키는지 확인한다. 조용히 자르지 않는다. */
+export function validateHexViewerFileRange(range: HexViewerFileRange | undefined): boolean {
+    if (!range || typeof range !== 'object') { return false; }
+    const { offset, length } = range;
+    return Number.isSafeInteger(offset) && Number.isSafeInteger(length)
+        && offset >= 0 && length > 0 && length <= HEX_VIEWER_MAX_FILE_SIZE
+        && Number.isSafeInteger(offset + length);
+}
+
+/**
+ * 원본 파일에서 범위만 읽는다. 같은 파일 핸들로 상태 확인과 읽기를 해, 확인한 뒤 파일이
+ * 바뀌어 다른 파일의 바이트를 읽는 경쟁을 막는다.
+ */
+export async function readHexViewerFileRange(
+    filePath: string,
+    range: Pick<HexViewerFileRange, 'offset' | 'length' | 'expectedSource'>
+): Promise<{ bytes: Buffer; fingerprint: HexViewerSourceFingerprint }> {
+    const handle = await fs.promises.open(filePath, 'r');
+    try {
+        const stat = await handle.stat();
+        if (range.expectedSource && !sameSourceFingerprint(stat, range.expectedSource)) {
+            throw new HexRangeSourceChangedError();
+        }
+        if (range.offset + range.length > stat.size) {
+            throw new HexRangeOutsideFileError(stat.size);
+        }
+        const bytes = Buffer.alloc(range.length);
+        let filled = 0;
+        while (filled < range.length) {
+            const { bytesRead } = await handle.read(bytes, filled, range.length - filled, range.offset + filled);
+            if (bytesRead === 0) { break; }
+            filled += bytesRead;
+        }
+        if (filled !== range.length) {
+            throw new HexRangeOutsideFileError(range.offset + filled);
+        }
+        return { bytes, fingerprint: { size: stat.size, mtimeMs: stat.mtimeMs } };
+    } finally {
+        await handle.close();
+    }
+}
+
+/** 웹뷰에 표시할 범위 정보. 문구는 웹뷰 번들(`buildHexViewerStrings`)의 템플릿으로 만든다. */
+export interface HexFileRangeView {
+    label: string;
+    offset: number;
+    length: number;
+    onRequestSourceRefresh?: () => void;
+}
+
+function compactRangeLabel(label: string): string {
+    return label.length > 120 ? `${label.slice(0, 120)}…` : label;
+}
 
 /** 웹뷰로 넘기기 전 선택 범위를 검증한다. 조용한 clamp는 잘못된 ELF 매핑을 숨기므로 하지 않는다. */
 export function validateHexViewerSelection(
@@ -502,12 +677,17 @@ async function openHexViewerFileInternal(
     // 타입 검사를 우회한 JS/any 호출도 같은 계약을 지켜야 한다. HEX/SREC의
     // dense 주소 범위는 원본 파일 offset이 아니므로 그 상태에서 선택하면
     // 엉뚱한 바이트를 가리킨다.
-    if (options?.initialSelection !== undefined && options.forceBinary !== true) {
+    if ((options?.initialSelection !== undefined || options?.fileRange !== undefined) && options.forceBinary !== true) {
         vscode.window.showErrorMessage(plainNotificationText(t(
             `Hex Viewer의 처음 선택 범위는 원본 바이너리 모드에서만 사용할 수 있습니다: ${fileName}`,
             `The initial Hex Viewer selection can only be used in raw binary mode: ${fileName}`
         )));
         return false;
+    }
+
+    if (options?.fileRange !== undefined) {
+        return openHexViewerFileRange(context, filePath, options.fileRange, preserveFocus, isCurrent,
+            (options as { initialSelection?: unknown }).initialSelection !== undefined);
     }
 
     let stat: fs.Stats;
@@ -568,6 +748,93 @@ async function openHexViewerFileInternal(
         initialSelection,
         reloadOptions,
         preserveFocus
+    );
+}
+
+/** 범위가 낡았다고 알리고, 호출자가 새로 고침 경로를 줬으면 버튼으로 연결한다. */
+function showHexRangeSourceChanged(fileName: string, range: HexViewerFileRange): void {
+    const message = plainNotificationText(t(
+        `${fileName}이(가) 바이트 범위를 계산한 뒤 바뀌었습니다. Memory Map을 새로 고친 뒤 바이트 보기를 다시 여세요.`,
+        `${fileName} changed after the byte range was computed. Refresh the Memory Map, then open the bytes again.`
+    ));
+    if (!range.onRequestSourceRefresh) {
+        void vscode.window.showWarningMessage(message);
+        return;
+    }
+    const refreshLabel = t('새로 고침', 'Refresh');
+    void vscode.window.showWarningMessage(message, refreshLabel).then(selected => {
+        if (selected === refreshLabel) { range.onRequestSourceRefresh?.(); }
+    });
+}
+
+async function openHexViewerFileRange(
+    context: vscode.ExtensionContext,
+    filePath: string,
+    range: HexViewerFileRange,
+    preserveFocus: boolean,
+    isCurrent: () => boolean,
+    hasInitialSelection: boolean
+): Promise<boolean> {
+    const fileName = path.basename(filePath);
+    if (hasInitialSelection || !validateHexViewerFileRange(range)) {
+        const tooLong = Number.isSafeInteger(range?.length) && range.length > HEX_VIEWER_MAX_FILE_SIZE;
+        vscode.window.showErrorMessage(plainNotificationText(tooLong
+            ? t(
+                `선택한 범위(${formatFileSize(range.length)})가 Hex Viewer 처리 한도(${formatFileSize(HEX_VIEWER_MAX_FILE_SIZE)})를 초과합니다: ${fileName}. 더 작은 심볼이나 섹션을 선택하세요.`,
+                `The selected range (${formatFileSize(range.length)}) exceeds the Hex Viewer limit (${formatFileSize(HEX_VIEWER_MAX_FILE_SIZE)}): ${fileName}. Select a smaller symbol or section.`
+            )
+            : t(
+                `Hex Viewer로 열 파일 범위가 올바르지 않습니다: ${fileName}`,
+                `The file range to open in Hex Viewer is invalid: ${fileName}`
+            )));
+        return false;
+    }
+
+    let read: { bytes: Buffer; fingerprint: HexViewerSourceFingerprint };
+    try {
+        read = await readHexViewerFileRange(filePath, range);
+    } catch (e: unknown) {
+        if (!isCurrent()) { return false; }
+        if (e instanceof HexRangeSourceChangedError) {
+            showHexRangeSourceChanged(fileName, range);
+        } else if (e instanceof HexRangeOutsideFileError) {
+            vscode.window.showErrorMessage(plainNotificationText(t(
+                `Hex Viewer 선택 범위가 파일을 벗어납니다: ${fileName}`,
+                `Hex Viewer selection is outside the file: ${fileName}`
+            )));
+        } else {
+            const reason = e instanceof Error ? e.message : String(e);
+            vscode.window.showErrorMessage(plainNotificationText(t(
+                `파일을 읽을 수 없습니다: ${filePath}\n${reason}`,
+                `Cannot read file: ${filePath}\n${reason}`
+            )));
+        }
+        return false;
+    }
+    if (!isCurrent()) { return false; }
+
+    // 주소 열이 원본 파일 offset 을 그대로 보이도록 범위 시작을 기준 주소로 둔다.
+    const result = parseBinary(read.bytes, range.offset);
+    const view: HexFileRangeView = {
+        label: range.label ?? '',
+        offset: range.offset,
+        length: range.length,
+        onRequestSourceRefresh: range.onRequestSourceRefresh,
+    };
+    // 다시 읽을 때(웹뷰 재로드)는 처음 읽은 파일과 같은지 확인한다. 그 사이 바뀌었으면 낡은 offset 이다.
+    const reloadOptions: HexViewerOpenOptions = {
+        forceBinary: true,
+        fileRange: { ...range, expectedSource: read.fingerprint },
+    };
+    return openPanel(
+        context,
+        filePath,
+        fileName,
+        result,
+        { startOffset: 0, endOffset: range.length - 1 },
+        reloadOptions,
+        preserveFocus,
+        { view, fingerprint: read.fingerprint }
     );
 }
 
@@ -795,7 +1062,9 @@ export function buildHexViewerHtml(
     expectedDeliveryId?: string,
     preferences?: HexViewerPreferences,
     /** 클립보드에서 연 탭이면 출처 설명. 있으면 바이너리 저장 버튼을 보여 준다. */
-    clipboardNote?: string
+    clipboardNote?: string,
+    /** 파일 범위만 읽어 연 탭이면 그 범위. 안내와 원본 변경 배너를 보여 준다. */
+    rangeView?: HexFileRangeView
 ): string {
     const totalSize = result.maxAddress - result.minAddress + 1;
     assertWithinHexViewerSpan(totalSize);
@@ -804,7 +1073,7 @@ export function buildHexViewerHtml(
         fileName, result.format, result.minAddress, result.maxAddress,
         result.byteCount, result.entryPoint, !!result.rawBuffer, webview, expectedDeliveryId,
         result.invalidRecordCount ?? 0, result.unaddressedRecordCount ?? 0,
-        normalizeHexViewerPreferences(preferences), clipboardNote
+        normalizeHexViewerPreferences(preferences), clipboardNote, rangeView
     );
 }
 
@@ -857,7 +1126,8 @@ function setupWebviewMessageHandler(
     isCurrent: () => boolean,
     onReady?: () => void | Promise<void>,
     onDataReceived?: (deliveryId: string) => void,
-    clipboardPreview?: HexClipboardPreview
+    clipboardPreview?: HexClipboardPreview,
+    onRequestSourceRefresh?: () => void
 ): HexWebviewHandshake {
     let readyReceived = false;
     let savingClipboard = false;
@@ -925,6 +1195,11 @@ function setupWebviewMessageHandler(
             hexContextTarget = { webview, isCurrent };
             return;
         }
+        if (message.command === 'refreshRangeSource') {
+            // 범위 모드의 "원본이 바뀜" 안내에서 고른 새로 고침. 범위를 만든 쪽(Memory Map)이 다시 분석한다.
+            onRequestSourceRefresh?.();
+            return;
+        }
         if (message.command === 'saveClipboardBinary' && clipboardPreview && !savingClipboard) {
             savingClipboard = true;
             try {
@@ -961,7 +1236,8 @@ function renderWithReadyHandshake(
     isCurrent: () => boolean,
     initialSelection?: HexViewerSelection,
     onReloadReady?: () => void | Promise<void>,
-    clipboardPreview?: HexClipboardPreview
+    clipboardPreview?: HexClipboardPreview,
+    rangeView?: HexFileRangeView
 ): HexWebviewHandshake {
     const deliveryId = generateHexNonce();
     // ready/fallback 콜백이 큰 HexParseResult를 패널 수명 내내 붙잡지 않게 한다.
@@ -1002,14 +1278,15 @@ function renderWithReadyHandshake(
                 pendingSelection = undefined;
             }
         },
-        clipboardPreview
+        clipboardPreview,
+        rangeView?.onRequestSourceRefresh
     );
     // 핸들러를 **먼저** 걸었으므로, 이후 단계가 던지면 그 구독이 주인 없이
     // 남는다 (`buildHexViewerHtml` 은 span 한도로 throw 할 수 있다). 호출부의
     // catch 는 오류 HTML 만 세팅하고 이 disposable 은 받지 못한다.
     try {
         const preferences = { ...getPreferenceStore(context).value, ...clipboardPreview?.preferences };
-        const html = buildHexViewerHtml(fileName, result, webview, deliveryId, preferences, clipboardPreview?.note ?? (clipboardPreview ? '' : undefined));
+        const html = buildHexViewerHtml(fileName, result, webview, deliveryId, preferences, clipboardPreview?.note ?? (clipboardPreview ? '' : undefined), rangeView);
         webview.html = html;
     } catch (e) {
         pendingResult = undefined;
@@ -1046,7 +1323,8 @@ function openPanel(
     result: HexParseResult,
     initialSelection?: HexViewerSelection,
     reloadOptions?: HexViewerOpenOptions,
-    preserveFocus = false
+    preserveFocus = false,
+    rangeOpen?: { view: HexFileRangeView; fingerprint: HexViewerSourceFingerprint }
 ): boolean {
     const key = hexPanelKey(filePath);
     let state = hexPanels.get(key);
@@ -1074,13 +1352,29 @@ function openPanel(
         panel.onDidDispose(() => {
             if (hexPanels.get(key) !== newState) { return; }
             disposeHexPanelMessage(newState);
+            disposeHexRangeSource(newState);
+            newState.viewStateDisposable?.dispose();
             hexPanels.delete(key);
         });
     }
 
     const panel = state.panel;
+    const panelState = state;
     try {
         disposeHexPanelMessage(state);
+        // 전체 파일을 다시 열면 범위 감시를 끝낸다. 새 범위를 열면 그 범위를 읽은 시점부터 다시 감시한다.
+        disposeHexRangeSource(state);
+        if (rangeOpen) {
+            const watch: HexRangeSourceWatch = { filePath, fingerprint: rangeOpen.fingerprint, notified: false };
+            state.rangeSource = watch;
+            watchHexRangeSource(state, watch);
+            if (!state.viewStateDisposable) {
+                // 빌드 뒤 탭으로 돌아왔을 때도 확인한다. 파일 감시는 워크스페이스 밖 경로에서 빠질 수 있다.
+                state.viewStateDisposable = panel.onDidChangeViewState(() => {
+                    if (panel.visible && hexPanels.get(key) === panelState) { void checkHexRangeSource(panelState); }
+                });
+            }
+        }
         // 같은 파일의 패널은 재사용되므로 열기마다 올라가는 세대 번호로 이전
         // ready/fallback 응답이 최신 렌더를 덮지 못하게 한다.
         const generation = ++state.renderGeneration;
@@ -1115,7 +1409,9 @@ function openPanel(
                         }
                     }
                 }
-            }
+            },
+            undefined,
+            rangeOpen?.view
         );
         if (hexPanels.get(key) !== state) {
             messageDisposable.dispose();
@@ -1233,6 +1529,19 @@ export function buildHexViewerStrings(): Record<string, string> {
             '잘못된 레코드·입력 줄 {n}개를 제외했습니다. 표시된 데이터는 불완전할 수 있으니 원본 파일을 확인하세요.',
             'Skipped {n} invalid records or input lines. Displayed data may be incomplete; check the source file.'
         ),
+        fileRangeNote: t(
+            '{label} · ELF 파일 오프셋 {start}–{end} ({length}바이트)만 읽었습니다. 주소 열은 파일 오프셋입니다.',
+            '{label} · Read only ELF file offsets {start}–{end} ({length} bytes). The address column shows file offsets.'
+        ),
+        fileRangeNoteNoLabel: t(
+            'ELF 파일 오프셋 {start}–{end} ({length}바이트)만 읽었습니다. 주소 열은 파일 오프셋입니다.',
+            'Read only ELF file offsets {start}–{end} ({length} bytes). The address column shows file offsets.'
+        ),
+        fileRangeStale: t(
+            '이 범위를 읽은 뒤 ELF 파일이 바뀌었습니다. 표시된 바이트는 현재 파일과 다를 수 있습니다. Memory Map을 새로 고친 뒤 바이트 보기를 다시 여세요.',
+            'The ELF file changed after this range was read. The bytes shown may differ from the current file. Refresh the Memory Map, then open the bytes again.'
+        ),
+        fileRangeRefresh: t('Memory Map 새로 고침', 'Refresh Memory Map'),
         unaddressedRecords: t(
             '손상된 주소 확장 뒤의 데이터 레코드 {n}개는 주소를 확인할 수 없어 제외했습니다. 원본 파일을 다시 생성하세요.',
             'Skipped {n} data records after a damaged address extension because their addresses are unknown. Regenerate the source file.'
@@ -1253,12 +1562,28 @@ function getWebviewContent(
     invalidRecordCount = 0,
     unaddressedRecordCount = 0,
     preferences: HexViewerPreferences = normalizeHexViewerPreferences(undefined),
-    clipboardNote?: string
+    clipboardNote?: string,
+    rangeView?: HexFileRangeView
 ): string {
     const formatLabel = format === 'intel' ? 'Intel HEX' : format === 'srec' ? 'Motorola SREC' : 'Binary';
     const entryStr = entryPoint !== undefined ? `0x${entryPoint.toString(16).toUpperCase().padStart(8, '0')}` : 'N/A';
     const S = buildHexViewerStrings();
     const stringsLiteral = JSON.stringify(S).replace(/</g, '\\u003c');
+    const hex8 = (value: number) => `0x${value.toString(16).toUpperCase().padStart(8, '0')}`;
+    const rangeNote = rangeView
+        ? (rangeView.label ? S.fileRangeNote : S.fileRangeNoteNoLabel)
+            .replace('{label}', () => compactRangeLabel(rangeView.label))
+            .replace('{start}', hex8(rangeView.offset))
+            .replace('{end}', hex8(rangeView.offset + rangeView.length - 1))
+            .replace('{length}', rangeView.length.toLocaleString())
+        : '';
+    const rangeHtml = rangeView
+        ? `<div class="range-note" id="hexRangeNote">${esc(rangeNote)}</div>
+    <div class="range-stale" id="hexRangeStale" role="alert" hidden>
+        <span>${esc(S.fileRangeStale)}</span>
+        ${rangeView.onRequestSourceRefresh ? `<button id="hexRangeRefresh" type="button">${esc(S.fileRangeRefresh)}</button>` : ''}
+    </div>`
+        : '';
     const expectedDeliveryLiteral = expectedDeliveryId === undefined
         ? 'null'
         : JSON.stringify(expectedDeliveryId);
@@ -1341,6 +1666,18 @@ function getWebviewContent(
     .toolbar button:hover { opacity: 0.85; }
     .toolbar .sep { width: 1px; height: 18px; background: var(--border); }
     .clipboard-note { color: var(--addr-color); font-size: 0.85em; padding: 4px 12px; }
+    .range-note { color: var(--addr-color); font-size: 0.85em; padding: 4px 12px; }
+    .range-stale {
+        display: flex; align-items: center; gap: 8px; padding: 6px 12px;
+        color: var(--vscode-editorWarning-foreground, #cca700);
+        border-bottom: 1px solid var(--border);
+    }
+    .range-stale[hidden] { display: none; }
+    .range-stale button {
+        background: var(--button-bg); color: var(--button-fg);
+        border: none; border-radius: 3px; padding: 3px 10px; cursor: pointer;
+        font-family: inherit; font-size: 0.85em;
+    }
     .clipboard-status { color: var(--fg); font-size: 0.85em; padding: 4px 12px; }
     .clipboard-status:empty { padding: 0; }
 
@@ -1461,6 +1798,7 @@ function getWebviewContent(
         <span id="gotoError" class="goto-error" role="alert"></span>
     </div>
     ${clipboardNote ? `<div class="clipboard-note">${esc(clipboardNote)}</div>` : ''}
+    ${rangeHtml}
     <div class="clipboard-status" id="hexClipboardStatus" role="status" aria-live="polite"></div>
     <div class="find-bar" id="findBar">
         <select id="findMode" aria-label="${esc(S.findModeLabel)}">
@@ -2583,8 +2921,18 @@ function getWebviewContent(
     const loadingEl = document.getElementById('hexLoading');
     let dataArrived = false;
 
+    const rangeStaleEl = document.getElementById('hexRangeStale');
+    const rangeRefreshBtn = document.getElementById('hexRangeRefresh');
+    if (rangeRefreshBtn) {
+        rangeRefreshBtn.addEventListener('click', () => vscode.postMessage({ command: 'refreshRangeSource' }));
+    }
+
     window.addEventListener('message', (event) => {
         const msg = event.data;
+        if (msg?.command === 'hexSourceChanged') {
+            if (rangeStaleEl) { rangeStaleEl.hidden = false; }
+            return;
+        }
         if (msg?.command === 'hexClipboardCopied') {
             hexClipboardStatus.textContent = msg.mode === 'raw' ? S.hexClipboardCopied : S.hexClipboardDisplayCopied;
             return;

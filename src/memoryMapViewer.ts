@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import { analyzeElfBuffer, analyzeListingBuffer } from './fileAnalysis';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import { classifySections, computeMemoryUsage, computeSymbolUsage, autoDetectRegions, summarizeSections, generateTextReport, generateSummaryReport, formatSize, formatHex, MemoryRegion, MemoryUsage, ElfSection, SectionSummary, ElfFileRangeResolution, ElfSymbol } from './elfParser';
+import { classifySections, computeMemoryUsage, computeSymbolUsage, autoDetectRegions, summarizeSections, generateTextReport, generateSummaryReport, formatSize, formatHex, formatMemoryRange, isMemoryCapacityKnown, memoryUsagePercent, MEMORY_SATURATION_PERCENT, MemoryRegion, MemoryRegionCapacitySource, MemoryUsage, ElfSection, SectionSummary, ElfFileRangeResolution, ElfSymbol } from './elfParser';
 import { parseLinkerFileWithDiagnostics } from './linkerScriptParser';
 import { ARM_LINK_MAX_ENTRIES, toMemoryRegions, toElfSections, toAggregatedSummary, toMemoryUsage } from './armLinkListParser';
 import { t } from './i18n';
@@ -339,12 +339,32 @@ function describeMemoryMapParseFailure(fileName: string, inputType: 'elf' | 'lis
  * 파일은 열기·Refresh마다 다시 읽는다. 파싱에 실패하면 caller가 기존 패널을
  * 건드리지 않을 수 있도록 명시적인 실패 결과를 반환한다.
  */
+/** 저장한 설정 파일 이름. 출처 표시에만 쓴다. */
+const MEMORY_MAP_SETTINGS_SOURCE_NAME = 'taskhub_types.json';
+
+/**
+ * 영역에 용량 출처를 붙인 **사본**을 만든다. 설정 객체는 History 에도 저장되므로 원본을 고치지 않는다.
+ * 이미 출처가 있는 영역(테스트·다른 호출자가 넘긴 값)은 그대로 둔다.
+ */
+function withCapacitySource(
+    regions: MemoryRegion[] | undefined,
+    source: MemoryRegionCapacitySource,
+    sourceName?: string
+): MemoryRegion[] {
+    return (regions ?? []).map(region => region.capacitySource ? { ...region } : {
+        ...region,
+        capacitySource: source,
+        ...(sourceName ? { capacitySourceName: sourceName } : {}),
+    });
+}
+
 function resolveMemoryMapRegions(
     config: MemoryMapConfig | undefined,
     mode: MemoryMapOpenMode
 ): MemoryMapRegionResolution {
+    const settingsRegions = () => withCapacitySource(config?.regions, 'settings', MEMORY_MAP_SETTINGS_SOURCE_NAME);
     if (!config?.linkerFilePath) {
-        return { ok: true, regions: config?.regions ?? [] };
+        return { ok: true, regions: settingsRegions() };
     }
 
     let linkerName = t('선택한 링커/스캐터 파일', 'selected linker/scatter file');
@@ -375,7 +395,7 @@ function resolveMemoryMapRegions(
                 `${reason} 저장된 영역 또는 ELF 프로그램 헤더로 계속 엽니다.`,
                 `${reason} Opening with saved regions or ELF program headers instead.`
             )));
-            return { ok: true, regions: config.regions ?? [] };
+            return { ok: true, regions: settingsRegions() };
         }
         if (diagnostics.some(diagnostic => diagnostic.code === 'scatter-assert')) {
             vscode.window.showInformationMessage(plainNotificationText(t(
@@ -383,7 +403,7 @@ function resolveMemoryMapRegions(
                 `ScatterAssert conditions were not evaluated (${linkerName}). Showing the declared memory regions; check the linker build result to verify the conditions.`
             )));
         }
-        return { ok: true, regions };
+        return { ok: true, regions: withCapacitySource(regions, 'linker', linkerName) };
     } catch (e: unknown) {
         const reason = describeMemoryMapLinkerFailure(e, linkerName);
         if (mode === 'refresh') {
@@ -394,7 +414,7 @@ function resolveMemoryMapRegions(
             `${reason} 저장된 영역 또는 ELF 프로그램 헤더로 계속 엽니다.`,
             `${reason} Opening with saved regions or ELF program headers instead.`
         )));
-        return { ok: true, regions: config.regions ?? [] };
+        return { ok: true, regions: settingsRegions() };
     }
 }
 
@@ -867,10 +887,16 @@ async function analyzeMemoryMapListing(
     }
 
     const sections = toElfSections(result);
-    const regions = toMemoryRegions(result);
+    const regions = withCapacitySource(toMemoryRegions(result), 'listing', fileName);
     const { flash, ram } = classifySections(sections);
     const sectionSummary = toAggregatedSummary(result);
-    const memoryUsage = toMemoryUsage(result);
+    // Listing 의 영역 용량은 Execution Region 의 Max 값이다. 출처와 시작 주소를 붙여 화면·보고서가 같은 기준을 쓰게 한다.
+    const memoryUsage = toMemoryUsage(result).map(usage => ({
+        ...usage,
+        origin: regions.find(region => region.name === usage.region)?.origin,
+        capacitySource: 'listing' as const,
+        capacitySourceName: fileName,
+    }));
     const flashTotal = flash.reduce((sum, s) => sum + s.size, 0);
     const ramTotal = ram.reduce((sum, s) => sum + s.size, 0);
     const textReport = generateTextReport(fileName, result.entryPoint, flashTotal, ramTotal, sectionSummary, memoryUsage);
@@ -1017,7 +1043,9 @@ function showPanel(
                 return {
                     name: usage.region,
                     addr: origin,
-                    info: `${formatSize(usage.used)} / ${formatSize(usage.total)}`,
+                    info: isMemoryCapacityKnown(usage)
+                        ? `${formatSize(usage.used)} / ${formatSize(usage.total)}`
+                        : t(`${formatSize(usage.used)} 사용 · 용량 미확인`, `${formatSize(usage.used)} used · capacity unknown`),
                 };
             }),
             hexTargets,
@@ -1082,11 +1110,23 @@ function showPanel(
                     return;
                 }
 
+                // 파일 전체가 아니라 이 행의 바이트만 읽는다. Memory Map(100 MiB)이 연 ELF 가 Hex Viewer
+                // 파일 한도(50 MiB)보다 커도 심볼 하나는 볼 수 있어야 한다. 렌더 당시 ELF 상태를 넘겨,
+                // 그 사이 다시 빌드됐으면 낡은 offset 을 읽지 않고 새로 고침을 안내한다.
                 await openHexViewerFile(context, filePath, {
                     forceBinary: true,
-                    initialSelection: {
-                        startOffset: target.fileRange.offset,
-                        endOffset: target.fileRange.offset + target.fileRange.size - 1,
+                    fileRange: {
+                        offset: target.fileRange.offset,
+                        length: target.fileRange.size,
+                        label: target.label,
+                        expectedSource: state.sourceFingerprint,
+                        onRequestSourceRefresh: () => {
+                            const current = panels.get(panelKey);
+                            if (current) {
+                                current.panel.reveal(vscode.ViewColumn.Active);
+                                void current.panel.webview.postMessage({ command: 'requestRefresh', renderId: current.renderId });
+                            }
+                        },
                     },
                 });
             } else if (message.command === 'openSource') {
@@ -2696,9 +2736,27 @@ export function buildMemoryMapStrings(): Record<string, string> {
             'AXF/ELF 파일에서는 섹션 단위 정보만 제공됩니다. 오브젝트(.o) 단위 분석 및 Linker 보고값은 ARM Linker Listing 파일을 사용하세요.',
             'AXF/ELF files provide section-level information only. Use an ARM Linker Listing file for object-level analysis and linker-reported values.'
         ),
+        // 자동 감지 여부는 영역마다 다르므로 이 안내에 넣지 않는다. 링커 스크립트로 연 ELF 에도
+        // "자동 리전 감지가 적용되었습니다"가 붙어 용량 출처를 오해하게 했다.
         elfSymbolInfo: t(
-            'ELF 심볼 테이블에서 함수/변수 정보를 추출하여 표시합니다. 프로그램 헤더 기반 자동 리전 감지가 적용되었습니다.',
-            'Function and variable details are extracted from the ELF symbol table. Program-header based automatic region detection was applied.'
+            'ELF 심볼 테이블에서 함수/변수 정보를 추출하여 표시합니다.',
+            'Function and variable details are extracted from the ELF symbol table.'
+        ),
+        colCapacitySource: t('용량 출처', 'Capacity source'),
+        capacityUnknown: t('용량 미확인', 'Capacity unknown'),
+        loadRange: t('적재 범위', 'Load range'),
+        capacitySourceLinker: t('링커 스크립트 ({name})', 'Linker script ({name})'),
+        capacitySourceSettings: t('사용자 설정 ({name})', 'User settings ({name})'),
+        capacitySourceListing: t('Linker Listing ({name})', 'Linker listing ({name})'),
+        capacitySourceUnspecified: t('지정한 영역 크기', 'Specified region size'),
+        capacityUnknownNote: t(
+            '용량 미확인 영역은 ELF 프로그램 헤더(PT_LOAD)에서 자동 감지한 적재 범위입니다. 적재 범위는 이미지가 차지한 주소 폭일 뿐 메모리 크기가 아니므로 사용률·여유 공간·포화 경고를 표시하지 않습니다. 링커 스크립트를 선택하거나 memoryMap.regions를 설정하면 그 용량 기준으로 표시합니다.',
+            'Regions marked capacity unknown were auto-detected from ELF program headers (PT_LOAD). A load range is the address span the image occupies, not the memory size, so no usage percentage, free space, or saturation warning is shown. Select a linker script or set memoryMap.regions to see them against that capacity.'
+        ),
+        saturatedBadge: t('포화 {percent}%', 'Saturated {percent}%'),
+        saturatedRegions: t(
+            '포화 영역(사용률 {threshold}% 이상): {regions}',
+            'Saturated regions (≥{threshold}% used): {regions}'
         ),
         noRegionsIntro: t(
             '메모리 영역 크기가 설정되지 않았습니다. 사용량 막대를 보려면:',
@@ -2709,6 +2767,22 @@ export function buildMemoryMapStrings(): Record<string, string> {
             'Add {setting} to {file}.'
         ),
     };
+}
+
+function usageColor(pct: number): string {
+    return pct > 90 ? 'var(--danger)' : pct > 70 ? 'var(--warn)' : 'var(--ok)';
+}
+
+/** 확인된 용량의 출처를 화면 문구로 만든다. 보고서(영어 고정)는 `describeMemoryCapacitySource` 를 쓴다. */
+function capacitySourceLabel(usage: MemoryUsage, S: Record<string, string>): string {
+    const name = usage.capacitySourceName ?? '';
+    const fill = (template: string) => name ? template.replace('{name}', () => name) : template.replace(/\s*\(\{name\}\)/, '');
+    switch (usage.capacitySource) {
+        case 'linker': return fill(S.capacitySourceLinker);
+        case 'settings': return fill(S.capacitySourceSettings);
+        case 'listing': return fill(S.capacitySourceListing);
+        default: return S.capacitySourceUnspecified;
+    }
 }
 
 function getWebviewContent(
@@ -2752,9 +2826,10 @@ function getWebviewContent(
         : '';
     // Build JSON data for lazy WebView rendering
     const regionJsonData = memoryUsage.map((u, regionIndex) => {
-        const pct = u.total > 0 ? (u.used / u.total * 100) : 0;
-        const color = pct > 90 ? 'var(--danger)' : pct > 70 ? 'var(--warn)' : 'var(--ok)';
-        const regionOrigin = regions.find(r => r.name === u.region)?.origin ?? 0;
+        const capacityKnown = isMemoryCapacityKnown(u);
+        const pct = memoryUsagePercent(u) ?? 0;
+        const color = usageColor(pct);
+        const regionOrigin = regions.find(r => r.name === u.region)?.origin ?? u.origin ?? 0;
 
         const allSegments = [
             ...u.sections.map((s, entryIndex) => ({
@@ -2822,9 +2897,15 @@ function getWebviewContent(
         const calcFree = u.freeSpaces.reduce((sum, f) => sum + f.size, 0);
         const linkerFree = u.reportedUsed !== undefined ? u.total - u.reportedUsed : 0;
 
+        // 자동 감지 영역의 `total` 은 적재 범위 폭이다. 그것을 분모로 쓰면 항상 100%가 나오므로
+        // 적재 범위·사용 바이트·용량 미확인만 적는다. 확인된 용량에는 출처를 붙인다.
+        const infoText = capacityKnown
+            ? `${S.colUsed}: ${formatSize(u.used)} / ${formatSize(u.total)} (${pct.toFixed(1)}%) | ${S.colFree}: ${formatSize(calcFree)} | ${S.colCapacitySource}: ${capacitySourceLabel(u, S)}`
+            : `${S.loadRange}: ${formatMemoryRange(regionOrigin, u.total)} | ${S.colUsed}: ${formatSize(u.used)} | ${S.capacityUnknown}`;
         return {
-            name: u.region, pct, color, mapSegHtml, mapBarSummary,
-            infoText: `${S.colUsed}: ${formatSize(u.used)} / ${formatSize(u.total)} (${pct.toFixed(1)}%) | ${S.colFree}: ${formatSize(calcFree)}`,
+            name: u.region, pct, color, mapSegHtml, mapBarSummary, ck: capacityKnown,
+            sat: capacityKnown && pct >= MEMORY_SATURATION_PERCENT,
+            infoText,
             linkerLine: u.reportedUsed !== undefined
                 ? `Linker: Base=${formatHex(regionOrigin)} Used=${formatHex(u.reportedUsed)} (${formatSize(u.reportedUsed)}) Max=${formatHex(u.total)} (${formatSize(u.total)}) Free: ${formatSize(linkerFree)}`
                 : '',
@@ -2848,6 +2929,7 @@ function getWebviewContent(
                 <span class="fold-icon" aria-hidden="true">▶</span>
                 <strong>${esc(rd.name)}</strong>
                 <span class="region-info">${esc(rd.infoText)}</span>
+                ${rd.sat ? `<span class="saturation-badge">${esc(S.saturatedBadge.replace('{percent}', () => rd.pct.toFixed(1)))}</span>` : ''}
             </span></h3>
             ${rd.linkerLine ? `<div class="region-linker">${esc(rd.linkerLine)}</div>` : ''}
             <!-- The same numbers are already spelled out in .region-info above,
@@ -2856,7 +2938,9 @@ function getWebviewContent(
                  가장 눈에 띄는 이 20px 띠를 눌러도 아무 일이 없었다. 키보드
                  경로는 헤더가 담당하므로 여기서는 마우스 편의만 더한다
                  (aria-hidden 이라 스크린리더에는 잡히지 않는다). -->
-            <div class="bar-bg" data-action="toggle-region" aria-hidden="true"><div class="bar-fill" style="width:${Math.min(rd.pct, 100)}%;background:${rd.color}"></div></div>
+            ${rd.ck
+                ? `<div class="bar-bg" data-action="toggle-region" aria-hidden="true"><div class="bar-fill" style="width:${Math.min(rd.pct, 100)}%;background:${rd.color}"></div></div>`
+                : '<div class="bar-bg capacity-unknown" data-action="toggle-region" aria-hidden="true"></div>'}
             <div class="region-detail" style="display:none"></div>
         </div>`).join('');
 
@@ -2868,29 +2952,46 @@ function getWebviewContent(
     const hasSectionHexTargets = sectionSummary.some(s => s.fileRange !== undefined);
 
     const regionOverviewRows = memoryUsage.map(u => {
-        const pct = u.total > 0 ? (u.used / u.total * 100) : 0;
+        const capacityKnown = isMemoryCapacityKnown(u);
+        const pct = memoryUsagePercent(u) ?? 0;
         const calcFree = u.freeSpaces.reduce((sum, f) => sum + f.size, 0);
-        const color = pct > 90 ? 'var(--danger)' : pct > 70 ? 'var(--warn)' : 'var(--ok)';
-        const origin = regions.find(r => r.name === u.region)?.origin ?? 0;
+        const color = usageColor(pct);
+        const origin = regions.find(r => r.name === u.region)?.origin ?? u.origin ?? 0;
         const linkerUsed = u.reportedUsed !== undefined ? formatSize(u.reportedUsed) : '-';
         const linkerFree = u.reportedUsed !== undefined ? formatSize(u.total - u.reportedUsed) : '-';
-        return `<tr class="overview-row" data-region="${esc(u.region)}">
+        const source = capacityKnown
+            ? capacitySourceLabel(u, S)
+            : `${S.loadRange} ${formatMemoryRange(origin, u.total)}`;
+        return `<tr class="overview-row${capacityKnown ? '' : ' capacity-unknown'}" data-region="${esc(u.region)}">
             <td><strong>${esc(u.region)}</strong></td>
             <td class="num">${formatHex(origin)}</td>
-            <td class="num">${formatSize(u.total)}</td>
+            <td class="num">${capacityKnown ? formatSize(u.total) : esc(S.capacityUnknown)}</td>
             ${hasLinkerData ? `<td class="num">${linkerUsed}</td>` : ''}
             <td class="num">${formatSize(u.used)}</td>
             ${hasLinkerData ? `<td class="num">${linkerFree}</td>` : ''}
-            <td class="num">${formatSize(calcFree)}</td>
-            <td class="num">${pct.toFixed(1)}%</td>
-            <td aria-hidden="true"><div class="mini-bar"><div class="mini-bar-fill" style="width:${Math.min(pct, 100)}%;background:${color}"></div></div></td>
+            <td class="num">${capacityKnown ? formatSize(calcFree) : '—'}</td>
+            <td class="num">${capacityKnown ? `${pct.toFixed(1)}%` : '—'}</td>
+            <td class="capacity-source">${esc(source)}</td>
+            <td aria-hidden="true">${capacityKnown
+                ? `<div class="mini-bar"><div class="mini-bar-fill" style="width:${Math.min(pct, 100)}%;background:${color}"></div></div>`
+                : '<div class="mini-bar capacity-unknown"></div>'}</td>
         </tr>`;
     }).join('');
+    const hasUnknownCapacity = memoryUsage.some(u => !isMemoryCapacityKnown(u));
+    // 포화 경고는 확인한 용량 기준으로만 낸다. 요약 보고서의 `Saturated regions` 와 같은 기준이다.
+    const saturatedLabels = memoryUsage
+        .filter(u => (memoryUsagePercent(u) ?? 0) >= MEMORY_SATURATION_PERCENT)
+        .map(u => `${u.region} (${(memoryUsagePercent(u) ?? 0).toFixed(1)}%)`);
+    const saturationNote = saturatedLabels.length > 0
+        ? `<div class="saturation-note" role="note">${esc(S.saturatedRegions
+            .replace('{threshold}', String(MEMORY_SATURATION_PERCENT))
+            .replace('{regions}', () => saturatedLabels.join(', ')))}</div>`
+        : '';
 
     const col = (label: string, numeric = true) => `<th class="${numeric ? 'num' : ''}" scope="col">${esc(label)}</th>`;
     const overviewHeaders = hasLinkerData
-        ? `${col(S.colRegion, false)}${col(S.colBase)}${col(S.colMax)}${col(S.colLinkerUsed)}${col(S.colCalcUsed)}${col(S.colLinkerFree)}${col(S.colCalcFree)}${col(S.colUsage)}<th aria-hidden="true"></th>`
-        : `${col(S.colRegion, false)}${col(S.colBase)}${col(S.colMax)}${col(S.colUsed)}${col(S.colFree)}${col(S.colUsage)}<th aria-hidden="true"></th>`;
+        ? `${col(S.colRegion, false)}${col(S.colBase)}${col(S.colMax)}${col(S.colLinkerUsed)}${col(S.colCalcUsed)}${col(S.colLinkerFree)}${col(S.colCalcFree)}${col(S.colUsage)}${col(S.colCapacitySource, false)}<th aria-hidden="true"></th>`
+        : `${col(S.colRegion, false)}${col(S.colBase)}${col(S.colMax)}${col(S.colUsed)}${col(S.colFree)}${col(S.colUsage)}${col(S.colCapacitySource, false)}<th aria-hidden="true"></th>`;
 
     // 정렬값을 행 속성으로 싣는다. 헤더 키(name / addr / endAddr / size /
     // bytes / type)와 이름을 맞춰야 정렬기가 찾는다.
@@ -3206,6 +3307,26 @@ function getWebviewContent(
         display: inline-block;
     }
     .mini-bar-fill { height: 100%; border-radius: 2px; }
+    /* 용량을 모르는 영역은 채움 막대 대신 빗금만 그린다. 비어 있는 막대는 0%로, 가득 찬 막대는 포화로 읽힌다. */
+    .bar-bg.capacity-unknown, .mini-bar.capacity-unknown {
+        background: repeating-linear-gradient(135deg, var(--hover-bg) 0 6px, transparent 6px 12px);
+        box-shadow: inset 0 0 0 1px var(--border);
+    }
+    .capacity-source { font-size: 12px; opacity: 0.85; }
+    .saturation-badge {
+        margin-left: 8px;
+        padding: 0 6px;
+        border-radius: 3px;
+        font-size: 11px;
+        color: var(--vscode-editorWarning-foreground, var(--warn));
+        border: 1px solid var(--vscode-editorWarning-foreground, var(--warn));
+    }
+    .saturation-note {
+        padding: 8px 12px;
+        border-left: 3px solid var(--vscode-editorWarning-foreground, var(--warn));
+        font-size: 12px;
+        margin-bottom: 12px;
+    }
     .region-linker {
         font-family: var(--vscode-editor-font-family, monospace);
         font-size: 11px;
@@ -3384,6 +3505,8 @@ function getWebviewContent(
     ${hasRegions ? `
         <div class="section-heading"><h2>${esc(S.memoryRegions)}</h2></div>
         <div class="table-scroll"><table class="overview-table"><thead><tr>${overviewHeaders}</tr></thead><tbody>${regionOverviewRows}</tbody></table></div>
+        ${saturationNote}
+        ${hasUnknownCapacity ? `<div class="info-note capacity-unknown-note">${esc(S.capacityUnknownNote)}</div>` : ''}
         ${!hasLinkerData && !hasSymbols ? `<div class="info-note">${esc(S.elfSectionInfo)}</div>` : ''}
         ${hasSymbols ? `<div class="info-note">${esc(S.elfSymbolInfo)}</div>` : ''}
         <div class="section-heading"><h2>${esc(S.regionDetails)}</h2><span id="regMatchInfo" role="status" aria-live="polite"></span> <button data-action="toggle-all" id="toggleAllBtn" title="${esc(S.expandAllHint)}" aria-label="${esc(S.expandAll)}" aria-expanded="false">▶ ${esc(S.expandAll)}</button>${hasFuncData ? ` <button data-action="toggle-func-col" title="${esc(S.toggleFunctionColumn)}" aria-label="${esc(S.toggleFunctionColumn)}">${esc(S.funcColumnToggle)} ▶</button>` : ''}</div>

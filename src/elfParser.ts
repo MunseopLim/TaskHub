@@ -55,10 +55,25 @@ export interface ElfSection {
     isNoBits: boolean; // .bss-like (occupies memory but not file space)
 }
 
+/**
+ * 영역 크기(`MemoryRegion.size`)를 어디서 확인했는지.
+ *
+ * - `linker`: 사용자가 고른 GNU linker script / ARM scatter file 의 MEMORY·실행 영역 선언
+ * - `settings`: `.vscode/taskhub_types.json` 의 `memoryMap.regions`
+ * - `listing`: ARM Linker Listing 의 Execution Region `Max`
+ * - `elf-load`: ELF `PT_LOAD` 프로그램 헤더에서 자동 감지한 **적재 범위**. 이 값은 실제로 쓴
+ *   바이트가 차지한 주소 폭일 뿐 메모리 용량이 아니다. 그래서 사용률·여유 공간·포화 경고를 내지 않는다.
+ */
+export type MemoryRegionCapacitySource = 'linker' | 'settings' | 'listing' | 'elf-load';
+
 export interface MemoryRegion {
     name: string;
     origin: number;
     size: number;
+    /** 용량 출처. 비어 있으면 출처를 모르는 확인된 용량으로 본다(이전 호출자·테스트 호환). */
+    capacitySource?: MemoryRegionCapacitySource;
+    /** 출처 파일 이름(링커 스크립트·Listing·설정 파일). 화면과 보고서의 출처 표시에만 쓴다. */
+    capacitySourceName?: string;
 }
 
 export interface MemoryUsageEntry {
@@ -86,6 +101,54 @@ export interface MemoryUsage {
     freeSpaces: { addr: number; size: number }[];
     /** Linker-reported used size (includes PAD). Only set for listing files. */
     reportedUsed?: number;
+    /** 영역 시작 주소. 자동 감지 영역에서는 적재 범위의 시작이다. */
+    origin?: number;
+    /** `MemoryRegion.capacitySource` 를 그대로 옮긴다. `elf-load` 면 `total` 은 용량이 아니라 적재 범위 폭이다. */
+    capacitySource?: MemoryRegionCapacitySource;
+    capacitySourceName?: string;
+}
+
+/** 이 영역의 `total` 을 용량으로 써도 되는가. 자동 감지한 적재 범위는 용량이 아니다. */
+export function isMemoryCapacityKnown(usage: { capacitySource?: MemoryRegionCapacitySource }): boolean {
+    return usage.capacitySource !== 'elf-load';
+}
+
+/** 확인된 용량 기준 사용률(%). 용량을 모르면 `undefined` — 0% 나 100% 로 대신하지 않는다. */
+export function memoryUsagePercent(usage: MemoryUsage): number | undefined {
+    if (!isMemoryCapacityKnown(usage) || usage.total <= 0) { return undefined; }
+    return usage.used / usage.total * 100;
+}
+
+/** 포화 경고 기준(사용률 80% 이상). 화면·요약 보고서가 같은 값을 쓴다. */
+export const MEMORY_SATURATION_PERCENT = 80;
+
+/** 보고서(영어 고정)용 용량 출처 표기. 화면 문구는 `memoryMapViewer` 의 번역 번들이 만든다. */
+export function describeMemoryCapacitySource(usage: Pick<MemoryUsage, 'capacitySource' | 'capacitySourceName'>): string {
+    const name = usage.capacitySourceName ? ` (${usage.capacitySourceName})` : '';
+    switch (usage.capacitySource) {
+        case 'linker': return `linker script${name}`;
+        case 'settings': return `user settings${name}`;
+        case 'listing': return `linker listing${name}`;
+        case 'elf-load': return 'capacity unknown (ELF PT_LOAD)';
+        default: return 'unspecified';
+    }
+}
+
+/** 영역의 inclusive 주소 범위 문자열. 자동 감지 영역에서는 적재 범위다. */
+export function formatMemoryRange(origin: number, size: number): string {
+    return `${formatHex(origin)}–${formatHex(size > 0 ? origin + size - 1 : origin)}`;
+}
+
+/**
+ * 용량을 모르는 영역의 결과를 보고용으로 정리한다. 적재 범위 안의 빈 주소는 정렬 패딩이나
+ * 섹션 사이 간격이지 쓸 수 있는 여유 공간이 아니므로 `[FREE]` 로 내보내지 않는다.
+ */
+function finishUsage(usage: MemoryUsage, region: MemoryRegion): MemoryUsage {
+    usage.origin = region.origin;
+    if (region.capacitySource) { usage.capacitySource = region.capacitySource; }
+    if (region.capacitySourceName) { usage.capacitySourceName = region.capacitySourceName; }
+    if (!isMemoryCapacityKnown(usage)) { usage.freeSpaces = []; }
+    return usage;
 }
 
 function sectionUsageType(section: ElfSection): string {
@@ -568,13 +631,13 @@ export function computeMemoryUsage(
         // Compute used from actual occupied span (handles overlapping sections)
         const actualUsed = region.size - freeSpaces.reduce((sum, f) => sum + f.size, 0);
 
-        usages.push({
+        usages.push(finishUsage({
             region: region.name,
             used: Math.min(actualUsed, region.size),
             total: region.size,
             sections: matchingSections.sort((a, b) => b.size - a.size),
             freeSpaces: freeSpaces.filter(f => f.size >= 4),
-        });
+        }, region));
     }
 
     return usages;
@@ -584,6 +647,8 @@ export function computeMemoryUsage(
  * Auto-detect memory regions from ELF PT_LOAD segments.
  * Groups contiguous segments and labels them as FLASH or RAM
  * based on flags (executable → FLASH, writable → RAM).
+ *
+ * 결과의 `size` 는 **적재 범위**다(용량 미확인). `capacitySource: 'elf-load'` 로 표시한다.
  */
 export function autoDetectRegions(segments: ElfSegment[], sections: ElfSection[]): MemoryRegion[] {
     const loadSegments = segments.filter(s => s.type === PT_LOAD && s.memsz > 0);
@@ -613,11 +678,13 @@ export function autoDetectRegions(segments: ElfSegment[], sections: ElfSection[]
             ramIdx++;
         }
 
-        // Use memsz as the region size (includes .bss)
+        // memsz 는 적재된 세그먼트의 폭(.bss 포함)이다. 메모리 용량이 아니므로 출처를 `elf-load` 로
+        // 표시해 사용률·여유·포화 경고 계산에서 빠지게 한다.
         regions.push({
             name,
             origin: seg.vaddr,
             size: seg.memsz,
+            capacitySource: 'elf-load',
         });
     }
 
@@ -633,7 +700,12 @@ export function autoDetectRegions(segments: ElfSegment[], sections: ElfSection[]
             flashRegion.size = Math.max(end, flashRegion.origin + flashRegion.size) - origin;
             flashRegion.origin = origin;
         } else {
-            regions.push({ name: flashIdx === 0 ? 'FLASH' : `FLASH_${flashIdx}`, origin: start, size: segment.filesz });
+            regions.push({
+                name: flashIdx === 0 ? 'FLASH' : `FLASH_${flashIdx}`,
+                origin: start,
+                size: segment.filesz,
+                capacitySource: 'elf-load',
+            });
             flashIdx++;
         }
     }
@@ -814,13 +886,13 @@ export function computeSymbolUsage(
 
         const actualUsed = region.size - freeSpaces.reduce((sum, f) => sum + f.size, 0);
 
-        usages.push({
+        usages.push(finishUsage({
             region: region.name,
             used: Math.min(actualUsed, region.size),
             total: region.size,
             sections: entries.sort((a, b) => b.size - a.size),
             freeSpaces: freeSpaces.filter(f => f.size >= 4),
-        });
+        }, region));
     }
 
     return usages;
@@ -876,10 +948,17 @@ export function generateTextReport(
     if (memoryUsage.length > 0) {
         lines.push('--- Memory Regions ---');
         for (const u of memoryUsage) {
-            const pct = u.total > 0 ? (u.used / u.total * 100).toFixed(1) : '0.0';
-            const calcFree = u.freeSpaces.reduce((sum, f) => sum + f.size, 0);
-            const freePct = u.total > 0 ? (calcFree / u.total * 100).toFixed(1) : '0.0';
-            lines.push(`${u.region}: ${formatSize(u.used)} / ${formatSize(u.total)} (${pct}%) | Free: ${formatSize(calcFree)} (${freePct}%)`);
+            if (!isMemoryCapacityKnown(u)) {
+                // 적재 범위를 용량처럼 쓰면 쓴 만큼이 곧 크기라 항상 100%·포화로 보인다.
+                const range = formatMemoryRange(u.origin ?? 0, u.total);
+                lines.push(`${u.region}: ${formatSize(u.used)} used | Load range: ${range} | Capacity: unknown (ELF PT_LOAD)`);
+            } else {
+                const pct = u.total > 0 ? (u.used / u.total * 100).toFixed(1) : '0.0';
+                const calcFree = u.freeSpaces.reduce((sum, f) => sum + f.size, 0);
+                const freePct = u.total > 0 ? (calcFree / u.total * 100).toFixed(1) : '0.0';
+                const source = u.capacitySource ? ` | Capacity: ${describeMemoryCapacitySource(u)}` : '';
+                lines.push(`${u.region}: ${formatSize(u.used)} / ${formatSize(u.total)} (${pct}%) | Free: ${formatSize(calcFree)} (${freePct}%)${source}`);
+            }
             for (const s of u.sections) {
                 // 한 행으로 합친 별칭도 덤프에서 이름으로 찾을 수 있게 남긴다.
                 const aliases = s.aliases?.length ? `  = ${s.aliases.join(', ')}` : '';
@@ -946,26 +1025,40 @@ export function generateSummaryReport(
     if (memoryUsage.length > 0) {
         lines.push('## Memory Regions');
         lines.push('');
-        lines.push('| Region | Base | Max | Used | Free | Usage |');
-        lines.push('|---|---|---|---|---|---|');
+        lines.push('| Region | Base | Max | Used | Free | Usage | Capacity source |');
+        lines.push('|---|---|---|---|---|---|---|');
         // Look up region origins from the authoritative regions array.
         // u.sections is sorted by size desc (see computeMemoryUsage / computeSymbolUsage),
         // so u.sections[0].addr is "largest section", NOT region base.
         const originByName = new Map(regions.map(r => [r.name, r.origin]));
         for (const u of memoryUsage) {
+            const origin = originByName.get(u.region) ?? u.origin ?? 0;
+            if (!isMemoryCapacityKnown(u)) {
+                lines.push(`| ${u.region} | ${formatHex(origin)} | unknown | ${formatSize(u.used)} | — | — | capacity unknown — load range ${formatMemoryRange(origin, u.total)} |`);
+                continue;
+            }
             const calcFree = u.freeSpaces.reduce((sum, f) => sum + f.size, 0);
             const pct = u.total > 0 ? (u.used / u.total * 100).toFixed(1) + '%' : '—';
-            const origin = originByName.get(u.region) ?? 0;
-            lines.push(`| ${u.region} | ${formatHex(origin)} | ${formatSize(u.total)} | ${formatSize(u.used)} | ${formatSize(calcFree)} | ${pct} |`);
+            lines.push(`| ${u.region} | ${formatHex(origin)} | ${formatSize(u.total)} | ${formatSize(u.used)} | ${formatSize(calcFree)} | ${pct} | ${describeMemoryCapacitySource(u)} |`);
         }
         lines.push('');
+        if (memoryUsage.some(u => !isMemoryCapacityKnown(u))) {
+            lines.push('_Capacity unknown: regions were auto-detected from ELF program headers (PT_LOAD). '
+                + 'The load range is the span the image occupies, not the memory size, so no usage percentage, '
+                + 'free space, or saturation warning is given. Provide a linker script or `memoryMap.regions` to get them._');
+            lines.push('');
+        }
 
         lines.push('## Top Sections per Region');
         lines.push('');
         for (const u of memoryUsage) {
             const calcFree = u.freeSpaces.reduce((sum, f) => sum + f.size, 0);
-            const pct = u.total > 0 ? (u.used / u.total * 100).toFixed(1) + '%' : '—';
-            lines.push(`### ${u.region} — ${formatSize(u.used)} / ${formatSize(u.total)} (${pct})`);
+            if (isMemoryCapacityKnown(u)) {
+                const pct = u.total > 0 ? (u.used / u.total * 100).toFixed(1) + '%' : '—';
+                lines.push(`### ${u.region} — ${formatSize(u.used)} / ${formatSize(u.total)} (${pct})`);
+            } else {
+                lines.push(`### ${u.region} — ${formatSize(u.used)} used (capacity unknown)`);
+            }
             lines.push('');
             const sorted = [...u.sections].sort((a, b) => b.size - a.size);
             const top = sorted.slice(0, topN);
@@ -1012,10 +1105,11 @@ export function generateSummaryReport(
             lines.push(`- Largest free hole: ${formatSize(largestHoleAcross.size)} @ ${formatHex(largestHoleAcross.addr)} in ${largestHoleAcross.region}`);
         }
         // Region-saturation heads-up — anything ≥80% used is worth flagging.
-        const saturated = memoryUsage.filter(u => u.total > 0 && (u.used / u.total) >= 0.8);
+        // 용량을 확인한 영역만 대상이다. 적재 범위는 쓴 만큼이 곧 크기라 늘 100%로 보인다.
+        const saturated = memoryUsage.filter(u => (memoryUsagePercent(u) ?? 0) >= MEMORY_SATURATION_PERCENT);
         if (saturated.length > 0) {
-            const labels = saturated.map(u => `${u.region} (${(u.used / u.total * 100).toFixed(1)}%)`).join(', ');
-            lines.push(`- Saturated regions (≥80%): ${labels}`);
+            const labels = saturated.map(u => `${u.region} (${(memoryUsagePercent(u) ?? 0).toFixed(1)}%)`).join(', ');
+            lines.push(`- Saturated regions (≥${MEMORY_SATURATION_PERCENT}%): ${labels}`);
         }
     }
 

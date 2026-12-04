@@ -5,6 +5,7 @@ import * as os from 'os';
 import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import {
+    buildMemoryMapStrings,
     openMemoryMapPanel,
     panelRegistry,
     MEMORY_MAP_MAX_FILE_SIZE,
@@ -421,16 +422,19 @@ suite('Memory Map Viewer Test Suite', () => {
             assert.ok(hexHandler, 'Hex Viewer ready handler가 설치되지 않았다');
             hexHandler!({ command: 'ready' });
             assert.strictEqual(hexPosted.length, 1);
-            assert.deepStrictEqual(hexPosted[0].initialSelection, {
-                startOffset: sectionEnd!.fileRange.kind === 'file' ? sectionEnd!.fileRange.offset : -1,
-                endOffset: sectionEnd!.fileRange.kind === 'file'
-                    ? sectionEnd!.fileRange.offset + sectionEnd!.fileRange.size - 1
-                    : -1,
-            });
-            assert.strictEqual(hexPosted[0].data.length, buffer.length, 'ELF 컨테이너 전체를 raw binary로 열어야 한다');
-            const selection = hexPosted[0].initialSelection;
-            assert.deepStrictEqual([...hexPosted[0].data.slice(selection.startOffset, selection.endOffset + 1)],
+            // 파일 전체가 아니라 그 행의 바이트만 읽는다(Hex Viewer 파일 한도보다 큰 ELF 대응).
+            assert.strictEqual(hexPosted[0].data.length, 4, '선택한 파일 범위만 읽어야 한다');
+            assert.deepStrictEqual(hexPosted[0].initialSelection, { startOffset: 0, endOffset: 3 },
+                '읽은 범위 전체를 처음 선택해야 한다');
+            assert.deepStrictEqual([...hexPosted[0].data],
                 [12, 13, 14, 15], 'Hex 선택은 함수의 처음부터 마지막 바이트까지 정확히 포함해야 한다');
+            assert.ok(hexPanelRegistry.isRangeView(filePath), '범위 모드로 열어야 원본 변경을 감시한다');
+            const hexHtml = hexPanelRegistry.getHtml(filePath) ?? '';
+            const startHex = `0x${(text.offset! + 12).toString(16).toUpperCase().padStart(8, '0')}`;
+            const endHex = `0x${(text.offset! + 15).toString(16).toUpperCase().padStart(8, '0')}`;
+            assert.ok(hexHtml.includes(startHex) && hexHtml.includes(endHex),
+                'Hex Viewer에 범위의 파일 오프셋을 표시해야 한다');
+            assert.ok(hexHtml.includes('section_end'), '어떤 행의 범위인지 표시해야 한다');
 
             await memoryHandler!({ command: 'openHex', targetId: bss!.id, renderId });
             assert.ok(warnings.some(message => /BSS|NOBITS/.test(message)), 'NOBITS는 파일 바이트가 없다고 안내해야 한다');
@@ -1705,5 +1709,159 @@ suite('Memory Map Save HTML 상한 (직렬화 이전)', () => {
 
         assert.strictEqual(posted[0].command, 'saveHtmlTooLarge');
         assert.ok(touched < 5000, `행 ${touched}개를 전부 훑었다 — 조기 종료가 없다`);
+    });
+});
+
+/**
+ * 용량 출처(로드맵 A-1). ELF 만 열면 PT_LOAD 적재 범위를 영역 크기로 쓰는데, 그 값은 쓴 만큼이 곧
+ * 크기라 사용률이 늘 100%·포화로 보였다. 자동 감지 영역은 적재 범위·사용 바이트·용량 미확인을,
+ * 확인한 용량에는 출처와 그 용량 기준의 사용률·여유·포화 경고를 화면과 복사 보고서에 같은 기준으로 낸다.
+ */
+suite('Memory Map 용량 출처', () => {
+    const tmpDir = path.join(os.tmpdir(), 'taskhub-test', 'capacity-source');
+    const S = buildMemoryMapStrings();
+    let originalCreate: typeof vscode.window.createWebviewPanel;
+    let memoryHandler: ((message: any) => Promise<void>) | undefined;
+
+    setup(() => {
+        fs.mkdirSync(tmpDir, { recursive: true });
+        panelRegistry.clear();
+        originalCreate = vscode.window.createWebviewPanel;
+        memoryHandler = undefined;
+        (vscode.window as any).createWebviewPanel = (_viewType: string, title: string) => {
+            let html = '';
+            return {
+                title,
+                active: true,
+                visible: true,
+                webview: {
+                    get html() { return html; },
+                    set html(value: string) { html = value; },
+                    cspSource: 'vscode-webview:',
+                    postMessage: () => Promise.resolve(true),
+                    onDidReceiveMessage: (handler: (message: any) => any) => {
+                        memoryHandler = handler;
+                        return { dispose() { /* no-op */ } };
+                    },
+                },
+                reveal() { /* no-op */ },
+                dispose() { /* no-op */ },
+                onDidDispose() { return { dispose() { /* no-op */ } }; },
+                onDidChangeViewState() { return { dispose() { /* no-op */ } }; },
+            } as unknown as vscode.WebviewPanel;
+        };
+    });
+
+    teardown(() => {
+        (vscode.window as any).createWebviewPanel = originalCreate;
+        panelRegistry.clear();
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    });
+
+    const ctx = {
+        extensionPath: path.resolve(__dirname, '..', '..'), subscriptions: [],
+        globalState: { get: () => undefined, update: async () => {} },
+    } as unknown as vscode.ExtensionContext;
+
+    function writeElf(name: string): string {
+        const filePath = path.join(tmpDir, name);
+        fs.writeFileSync(filePath, buildElf32WithDataLoadAddress());
+        return filePath;
+    }
+
+    function regionData(filePath: string): any[] {
+        const html = panelRegistry.getHtml(filePath) ?? '';
+        const match = html.match(/^const RD = (.*);$/m);
+        assert.ok(match, 'RD 데이터를 찾지 못했다');
+        return JSON.parse(match![1]);
+    }
+
+    async function copySummary(filePath: string): Promise<string> {
+        const html = panelRegistry.getHtml(filePath) ?? '';
+        const renderId = JSON.parse(html.match(/const RENDER_ID = ("[^"]+");/)![1]);
+        // clipboard API 는 읽기 전용 속성이라 바꿔 끼울 수 없다. 실제 클립보드에 쓴 뒤 읽는다.
+        const originalInfo = vscode.window.showInformationMessage;
+        try {
+            await vscode.env.clipboard.writeText('');
+            (vscode.window as any).showInformationMessage = () => Promise.resolve(undefined);
+            await memoryHandler!({ command: 'copyReport', kind: 'summary', renderId });
+        } finally {
+            (vscode.window as any).showInformationMessage = originalInfo;
+        }
+        return vscode.env.clipboard.readText();
+    }
+
+    test('ELF만 열면 적재 범위·사용 바이트·용량 미확인을 표시하고 사용률·포화 경고를 내지 않는다', async () => {
+        const filePath = writeElf('auto.axf');
+        assert.ok(await openMemoryMapPanel(ctx, filePath));
+        const html = panelRegistry.getHtml(filePath) ?? '';
+        const rd = regionData(filePath);
+        assert.ok(rd.length > 0, '자동 감지 영역이 없다');
+        for (const region of rd) {
+            assert.strictEqual(region.ck, false, `${region.name}: 적재 범위를 확인된 용량으로 다뤘다`);
+            assert.strictEqual(region.sat, false, `${region.name}: 적재 범위로 포화 경고를 냈다`);
+            assert.ok(region.infoText.includes(S.loadRange) && region.infoText.includes(S.capacityUnknown),
+                `${region.name}: 적재 범위와 용량 미확인을 함께 적어야 한다 — ${region.infoText}`);
+            assert.ok(!region.infoText.includes('%'), `${region.name}: 용량을 모르면 사용률을 내면 안 된다`);
+            assert.ok(!region.segments.some((segment: any) => segment.t === 'FREE'),
+                `${region.name}: 적재 범위 안의 빈 주소를 여유 공간으로 표시했다`);
+        }
+        assert.ok(html.includes('capacity-unknown-note'), '용량 미확인 이유를 안내해야 한다');
+        assert.ok(!html.includes('class="saturation-note"'), '용량 미확인 영역으로 포화 경고를 냈다');
+        assert.ok(!html.includes('100.0%'), '적재 범위를 분모로 쓴 100% 가 남아 있다');
+        assert.ok(html.includes('0x08000000–'), '적재 주소 범위를 표시해야 한다');
+
+        const summary = await copySummary(filePath);
+        assert.match(summary, /\| FLASH \| 0x08000000 \| unknown \|/);
+        assert.ok(summary.includes('capacity unknown — load range 0x08000000–'), summary);
+        assert.ok(!summary.includes('Saturated'), '복사 보고서도 용량 미확인 영역에 포화 경고를 내면 안 된다');
+        assert.ok(!summary.includes('100.0%'));
+    });
+
+    test('사용자 설정 용량은 출처와 그 용량 기준의 사용률·여유·포화 경고를 화면과 복사 보고서에 같이 낸다', async () => {
+        const filePath = writeElf('settings.axf');
+        // FLASH 에는 .text(0x400)·.rodata(0x100)·.data 적재 이미지(0x80) = 0x580 바이트가 놓인다.
+        assert.ok(await openMemoryMapPanel(ctx, filePath, {
+            regions: [
+                { name: 'FLASH', origin: 0x08000000, size: 0x600 },
+                { name: 'RAM', origin: 0x20000000, size: 0x10000 },
+            ],
+        }));
+        const html = panelRegistry.getHtml(filePath) ?? '';
+        const [flash, ram] = regionData(filePath);
+        assert.strictEqual(flash.ck, true);
+        assert.strictEqual(flash.sat, true, '91.7% 는 포화 경고 대상이다');
+        assert.strictEqual(ram.sat, false);
+        assert.ok(flash.infoText.includes('91.7%'), flash.infoText);
+        const sourceLabel = S.capacitySourceSettings.replace('{name}', 'taskhub_types.json');
+        assert.ok(flash.infoText.includes(sourceLabel), `설정 출처가 없다: ${flash.infoText}`);
+        assert.ok(html.includes('class="saturation-note"'), '화면에 포화 경고가 없다');
+        assert.ok(html.includes('saturation-badge'), '영역 카드에 포화 표시가 없다');
+        assert.ok(!html.includes('capacity-unknown-note'));
+
+        const summary = await copySummary(filePath);
+        assert.ok(summary.includes('| 91.7% | user settings (taskhub_types.json) |'), summary);
+        assert.ok(summary.includes('Saturated regions (≥80%): FLASH (91.7%)'), summary);
+    });
+
+    test('링커 스크립트 용량은 파일 이름과 함께 출처를 표시한다', async () => {
+        const filePath = writeElf('linker.axf');
+        const linkerPath = path.join(tmpDir, 'board.ld');
+        fs.writeFileSync(linkerPath, [
+            'MEMORY',
+            '{',
+            '    FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = 256K',
+            '    RAM (rwx)   : ORIGIN = 0x20000000, LENGTH = 64K',
+            '}',
+        ].join('\n'));
+        assert.ok(await openMemoryMapPanel(ctx, filePath, { linkerFilePath: linkerPath }));
+        const [flash] = regionData(filePath);
+        const sourceLabel = S.capacitySourceLinker.replace('{name}', 'board.ld');
+        assert.strictEqual(flash.ck, true);
+        assert.ok(flash.infoText.includes(sourceLabel), flash.infoText);
+        assert.ok(flash.infoText.includes('0.5%'), `256 KiB 기준 사용률이어야 한다: ${flash.infoText}`);
+        const summary = await copySummary(filePath);
+        assert.ok(summary.includes('linker script (board.ld)'), summary);
+        assert.ok(!summary.includes('capacity unknown'));
     });
 });
