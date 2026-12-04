@@ -1409,6 +1409,81 @@ with Parameters**는 Node.js가 설치된 환경에서 `.js` 파일을 실행합
 제어에도 쓰면 `value`와 `args`를 나누고, 실행할 프로그램이나 태스크 종류까지 달라질 때만 `switch`를
 사용합니다.
 
+### ARM toolchain으로 ELF 분석
+
+GNU Arm toolchain(`arm-none-eabi-*`)의 binutils를 `fileDialog`·`inputBox`·`command`로 조합합니다. TaskHub는 toolchain을
+찾거나 설치하지 않으며, 결과는 일반 터미널에 출력합니다. 네 액션 전체는 [`examples/arm_toolchain/`](../examples/arm_toolchain/README.md)에
+있습니다.
+
+| 액션 ID | 도구와 인자 (`${elf.path}`는 고른 ELF) | 확인할 내용 |
+| --- | --- | --- |
+| `arm.size` | `arm-none-eabi-size --format=berkeley ${elf.path}` | text/data/bss 크기 |
+| `arm.nm.sizeSort` | `arm-none-eabi-nm --print-size --size-sort --reverse-sort --demangle ${elf.path}` | 큰 심볼부터 |
+| `arm.addr2line` | `arm-none-eabi-addr2line -e ${elf.path} --functions --demangle --inlines --pretty-print ${address}` | PC 등 코드 주소의 함수명·소스 위치 |
+| `arm.objdump.range` | `arm-none-eabi-objdump --disassemble --demangle --line-numbers --start-address=${start} --stop-address=${stop} ${elf.path}` | 지정한 주소 범위의 disassembly |
+
+`arm.addr2line` 전체 정의입니다. 다른 액션도 ELF 선택 → 주소 입력 → 명령 순서로 같습니다.
+
+```json
+{
+  "id": "arm.addr2line",
+  "title": "ARM: 주소 → 함수·소스 위치 (PATH)",
+  "action": {
+    "description": "arm-none-eabi-addr2line으로 PC 등 코드 주소를 함수명과 소스 위치로 바꿉니다.",
+    "tasks": [
+      {
+        "id": "elf",
+        "type": "fileDialog",
+        "options": {
+          "title": "ELF 선택",
+          "openLabel": "주소 해석",
+          "filters": { "ELF": ["elf", "axf", "out"], "All files": ["*"] }
+        }
+      },
+      {
+        "id": "address",
+        "type": "inputBox",
+        "prompt": "해석할 코드 주소 (16진수)",
+        "placeHolder": "0x08001234",
+        "validatePattern": "^(0[xX])?[0-9a-fA-F]+$",
+        "validateMessage": "16진수 주소를 입력하세요. 예: 0x08001234"
+      },
+      {
+        "id": "addr2line",
+        "type": "command",
+        "command": "arm-none-eabi-addr2line",
+        "args": ["-e", "${elf.path}", "--functions", "--demangle", "--inlines", "--pretty-print", "${address}"],
+        "revealTerminal": "always"
+      }
+    ]
+  }
+}
+```
+
+**toolchain 위치 지정.** 위처럼 실행 파일 이름만 쓰면 VS Code 확장 호스트가 받은 `PATH`에서 찾습니다.
+toolchain을 설치하거나 `PATH`를 바꾼 뒤에는 VS Code를 다시 시작해야 반영됩니다. `PATH`에 넣지 않았거나 여러 버전 중
+하나를 고정하려면 `command`에 OS별 [절대경로](#여러-os에서-같은-액션-쓰기)를 씁니다. `args`는 그대로 둡니다.
+
+```json
+"command": {
+  "windows": "\"C:\\Program Files (x86)\\Arm GNU Toolchain arm-none-eabi\\14.2 rel1\\bin\\arm-none-eabi-addr2line.exe\"",
+  "macos": "/Applications/ArmGNUToolchain/14.2.rel1/arm-none-eabi/bin/arm-none-eabi-addr2line",
+  "linux": "/opt/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi/bin/arm-none-eabi-addr2line"
+}
+```
+
+경로는 설치 위치의 예시이므로 실제 위치로 바꿉니다. Windows 경로에는 공백이 있어 [따옴표로 묶습니다](#windows-실행-파일-경로와-json-역슬래시).
+절대경로 형태의 액션 ID는 `arm.abs.*`이므로 두 형태를 같은 `.vscode/actions.json`에 함께 넣을 수 있습니다.
+
+- **주소 형식**: `addr2line`은 입력을 항상 16진수로 읽으므로 `0x`를 생략해도 됩니다. `objdump`의 `--start-address`·`--stop-address`는
+  `0x`가 없으면 10진수(앞자리 `0`이면 8진수)로 읽기 때문에 예제는 `0x`를 요구합니다. 끝 주소는 범위에 포함되지 않습니다.
+- **출력**: 터미널의 `파일:줄`은 VS Code 터미널 링크로 열 수 있습니다. 출력이 길어 편집기에서 검색하려면 해당 `command`에
+  `"passTheResultToNextTask": true`와 `"output": { "mode": "editor" }`를 추가합니다([출력 표시·저장](#출력-표시저장)).
+- **다른 접두사**: `arm-zephyr-eabi-` 등 GNU binutils의 다른 접두사도 실행 파일 이름만 바꾸면 됩니다.
+- **터미널에서 실행**: [Standalone CLI](features.md#standalone-cli)에서는 대화상자 대신 태스크 ID로 입력을 전달하며, ELF 경로는
+  워크스페이스 기준 상대 경로도 됩니다. 이때 toolchain은 CLI를 실행한 셸의 `PATH`에서 찾습니다.
+  예: `taskhub run arm.addr2line --trust --input elf=build/app.elf --input address=0x08001234`
+
 ## 11. 실행 전 확인
 
 - JSON 자동완성과 오류 밑줄: [`schema/actions.schema.json`](../schema/actions.schema.json)
