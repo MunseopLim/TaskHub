@@ -98,6 +98,34 @@ function observeHtml(html: string): string {
                         });
                         input.dispatchEvent(key);
                         keyResults.push({ prevented: key.defaultPrevented });
+                    } else if (operation.kind === 'drag') {
+                        // 그립에서 시작한 포인터 드래그를 실제 DragEvent·DataTransfer로
+                        // 재현한다. 실제 포인터처럼 그립이 포커스를 먼저 가져가
+                        // 편집 중 입력의 blur가 나고, 드롭 대상은 dragstart 뒤의
+                        // 현재 화면에서 다시 찾는다.
+                        const source = required('button[data-move-row="' + operation.from + '"]');
+                        const sourceRow = source.closest('tr');
+                        const dataTransfer = new DataTransfer();
+                        const fire = (target, type, init) => {
+                            const dragEvent = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer, ...init });
+                            target.dispatchEvent(dragEvent);
+                            return dragEvent;
+                        };
+                        source.focus();
+                        const start = fire(source, 'dragstart', {});
+                        // 브라우저는 dragstart 중에 원본 노드가 문서에서 빠지면
+                        // 드래그를 시작하지 않는다. 합성 이벤트는 이를 흉내 내지
+                        // 않으므로 원본 행이 살아 있는지 함께 보고한다.
+                        const sourceConnected = sourceRow.isConnected;
+                        if (!start.defaultPrevented) {
+                            const target = required('tr[data-drag-row="' + operation.to + '"]');
+                            const rect = target.getBoundingClientRect();
+                            const clientY = operation.position === 'before' ? rect.top + 1 : rect.bottom - 1;
+                            fire(target, 'dragover', { clientY });
+                            fire(target, 'drop', { clientY });
+                        }
+                        fire(source, 'dragend', {});
+                        keyResults.push({ prevented: start.defaultPrevented, sourceConnected });
                     }
                 }
                 api.postMessage({ command: 'testResult', request: event.data.request, keyResults, ...inspect() });
@@ -931,6 +959,55 @@ suite('JSON Editor 실제 브라우저 편집과 저장', function () {
             state = await browser.operate([{ kind: 'open', col: 'a', row: 1 }, key('ArrowRight')]);
             assert.strictEqual(state.keyResults[0].prevented, false);
             assert.ok(state.cells.find((cell: { row: number; col: string; editing: boolean }) => cell.row === 1 && cell.col === "a")?.editing);
+        });
+    });
+
+    test('셀 편집 중 행을 드래그하면 입력을 먼저 확정하고 행을 옮기며, 잘못된 JSON 셀이면 드래그를 시작하지 않는다', async () => {
+        const initial = { rows: [{ a: 'first', obj: { k: 1 } }, { a: 'second', obj: { k: 2 } }, { a: 'third', obj: { k: 3 } }] };
+        await withJsonBrowser(initial, async browser => {
+            const column = (state: BrowserMessage, col: string) => state.cells
+                .filter((cell: any) => cell.col === col)
+                .sort((left: any, right: any) => left.row - right.row)
+                .map((cell: any) => cell.label);
+            // 잘못된 JSON 셀은 드래그를 막고 입력과 편집 상태를 그대로 둔다.
+            let state = await browser.operate([
+                { kind: 'edit', col: 'obj', value: '{"k":' },
+                { kind: 'drag', from: 0, to: 2, position: 'after' },
+            ]);
+            assert.strictEqual(state.keyResults[0].prevented, true, '잘못된 JSON 셀을 두고 드래그를 시작했다');
+            assert.deepStrictEqual(column(state, 'a'), ['first', 'second', 'third']);
+            assert.strictEqual(state.cells.find((cell: any) => cell.row === 0 && cell.col === 'obj').editing, true);
+            assert.strictEqual(state.cells.find((cell: any) => cell.row === 0 && cell.col === 'obj').input, '{"k":');
+            assert.strictEqual(state.errorVisible, true);
+
+            // 고친 뒤 다른 셀을 편집하다 드래그하면 입력이 확정되고 행이 옮겨진다.
+            state = await browser.operate([
+                { kind: 'edit', col: 'obj', value: '{"k":10}' },
+                { kind: 'key', selector: 'td[data-row="0"][data-col="obj"] textarea', key: 'Enter', ctrlKey: true },
+                { kind: 'edit', col: 'a', value: 'typed' },
+                { kind: 'drag', from: 0, to: 2, position: 'after' },
+            ]);
+            assert.strictEqual(state.keyResults[1].prevented, false);
+            assert.deepStrictEqual(column(state, 'a'), ['second', 'third', 'typed'], '편집 중 드래그가 행을 옮기지 않았다');
+            assert.strictEqual(state.keyResults[1].sourceConnected, true,
+                'dragstart 중에 표를 다시 그리면 원본 행이 문서에서 빠져 브라우저가 드래그를 취소한다');
+            assert.ok(state.cells.every((cell: any) => !cell.editing));
+            assert.strictEqual(state.errorVisible, false);
+
+            // 드롭 없이 끝난 드래그도 확정한 값을 화면에 반영한다.
+            state = await browser.operate([
+                { kind: 'edit', row: 2, col: 'a', value: 'kept' },
+                { kind: 'drag', from: 2, to: 2, position: 'after' },
+            ]);
+            assert.deepStrictEqual(column(state, 'a'), ['second', 'third', 'kept']);
+            assert.ok(state.cells.every((cell: any) => !cell.editing));
+
+            const after = browser.messages.length;
+            await browser.operate([{ kind: 'click', id: 'btnSave' }]);
+            assert.strictEqual((await browser.waitFor('saveAck', after)).dirty, false);
+            assert.deepStrictEqual(JSON.parse(fs.readFileSync(browser.filePath, 'utf8')), {
+                rows: [{ a: 'second', obj: { k: 2 } }, { a: 'third', obj: { k: 3 } }, { a: 'kept', obj: { k: 10 } }],
+            });
         });
     });
 
