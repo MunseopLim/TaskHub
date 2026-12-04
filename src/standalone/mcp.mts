@@ -49,7 +49,7 @@ export async function serve(workspace: Workspace, signal: AbortSignal, version: 
                 case 'validate_action': data = workspace.validate(actionId); isError = !data.valid; break;
                 case 'preview_action': data = workspace.preview(actionId); break;
                 case 'run_action':
-                    data = await workspace.run(actionId, parseInputs(args.inputs ?? {}), extra.signal);
+                    data = await workspace.run(actionId, parseInputs(args.inputs ?? {}), extra.signal, undefined, 'mcp');
                     isError = data.exitCode !== 0;
                     break;
                 case 'list_run_history': data = await workspace.history(args.limit as number | undefined); break;

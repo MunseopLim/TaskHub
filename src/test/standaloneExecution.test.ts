@@ -701,12 +701,18 @@ suite('Standalone Core, CLI and stdio MCP', function () {
             assert.equal(second.error, false);
             assert.equal(second.data.outcome, first.data.outcome);
             assert.equal(fs.readFileSync(path.join(root, 'result'), 'utf8'), expected);
-            for (const runId of [first.data.runId, second.data.runId]) {
+            for (const [runId, source] of [[first.data.runId, 'cli'], [second.data.runId, 'mcp']]) {
                 const log = (await client.call('get_run_log', { runId })).data;
                 assert.deepEqual(log, invoke(['logs', runId]).data);
                 assert.deepEqual(log.tasks[1].output, { availability: 'captured', stdout: expected, stderr: 'diagnostic' });
+                // VS Code History가 CLI와 MCP 실행을 구분하고, 보고서가 TaskHub가 쓴 파일을 열 수 있게 한다.
+                assert.equal(log.source, source);
+                assert.deepEqual(log.tasks[2].artifacts, [path.join(fs.realpathSync.native(root), 'result')]);
             }
-            assert.deepEqual((await client.call('list_run_history')).data, invoke(['history']).data);
+            const history = (await client.call('list_run_history')).data;
+            assert.deepEqual(history, invoke(['history']).data);
+            assert.deepEqual(Object.fromEntries(history.runs.map((run: { runId: string; source: string }) => [run.runId, run.source])),
+                { [first.data.runId]: 'cli', [second.data.runId]: 'mcp' });
             fs.writeFileSync(config, JSON.stringify([action('renamed', [])]));
             assert.equal((await client.call('list_actions')).data.actions[0].id, 'renamed');
         } finally { await client.close(); }

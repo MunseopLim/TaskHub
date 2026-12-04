@@ -1,12 +1,108 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import type * as vscode from 'vscode';
 import { t } from './i18n';
-import { formatDuration } from './providers/historyProvider';
-import type {
-    ActionRunLog,
-    TaskRunLogDiagnostics,
-    TaskRunLogOutput,
-    TaskRunLogRecord,
-    TaskRunLogStatus,
+import { isInsideWorkspaceRoots } from './pipelineUtils';
+import { formatDuration, formatHistoryRunSource } from './providers/historyProvider';
+import {
+    RUN_LOG_HIDDEN_ARTIFACT,
+    runLogSource,
+    type ActionRunLog,
+    type TaskRunLogDiagnostics,
+    type TaskRunLogOutput,
+    type TaskRunLogRecord,
+    type TaskRunLogStatus,
 } from './runLogStore';
+
+/** 보고서의 산출물을 여는 TaskHub 도구. 확장자로만 고르며 파일 내용을 미리 읽지 않는다. */
+export type RunArtifactViewer = 'memoryMap' | 'hexViewer';
+
+const ARTIFACT_VIEWERS: Record<string, RunArtifactViewer> = {
+    '.elf': 'memoryMap',
+    '.axf': 'memoryMap',
+    '.bin': 'hexViewer',
+    '.hex': 'hexViewer',
+};
+
+export function runArtifactViewer(filePath: string): RunArtifactViewer | undefined {
+    return ARTIFACT_VIEWERS[path.extname(filePath).toLowerCase()];
+}
+
+/**
+ * 열기 직전의 산출물 상태. `available`만 열기 동작을 받는다.
+ *
+ * - `sensitive`: 민감한 실행 문맥에서 만들어 경로가 가려졌다.
+ * - `outside-workspace`: 지금 열린 워크스페이스 폴더 밖이다(zip은 워크스페이스 밖에도 쓸 수 있다).
+ * - `missing`: 삭제·이동됐거나 일반 파일이 아니다.
+ */
+export type RunArtifactState = 'available' | 'missing' | 'outside-workspace' | 'sensitive';
+
+export interface RunArtifactStatus {
+    state: RunArtifactState;
+    viewer?: RunArtifactViewer;
+    /** 실행이 끝난 뒤 파일이 바뀌었다 — 이후 실행이 같은 경로에 썼을 수 있다. */
+    modifiedAfterRun?: boolean;
+}
+
+/** 파일 시스템의 수정 시각 단위(FAT 2초)와 반올림 때문에 실행 직후의 쓰기를 "이후 수정"으로 보지 않는 여유. */
+const MODIFIED_AFTER_RUN_SLACK_MS = 2000;
+
+/**
+ * 기록된 산출물 경로를 지금 열어도 되는지 판정한다. 보고서를 그릴 때와 열기 직전에 **둘 다** 부른다 —
+ * 보고서를 연 뒤 파일이 지워지거나 링크로 바뀔 수 있다. 로그 파일은 워크스페이스 데이터라 그 안의 경로를
+ * 믿지 않고 워크스페이스 경계(실제 경로 기준)와 파일 종류를 다시 확인한다.
+ *
+ * 열 도구가 없는 파일은 `undefined`다(가려진 경로는 예외로 `sensitive`를 돌려 이유를 보여 준다).
+ */
+export function inspectRunArtifact(
+    filePath: string,
+    workspaceRoots: readonly string[],
+    finishedAt: number
+): RunArtifactStatus | undefined {
+    if (filePath === RUN_LOG_HIDDEN_ARTIFACT) { return { state: 'sensitive' }; }
+    const viewer = runArtifactViewer(filePath);
+    if (!viewer) { return undefined; }
+    if (!path.isAbsolute(filePath) || !isInsideWorkspaceRoots(filePath, [...workspaceRoots])) {
+        return { state: 'outside-workspace', viewer };
+    }
+    let stat: fs.Stats;
+    try {
+        stat = fs.statSync(filePath);
+    } catch {
+        return { state: 'missing', viewer };
+    }
+    if (!stat.isFile()) { return { state: 'missing', viewer }; }
+    return {
+        state: 'available',
+        viewer,
+        ...(stat.mtimeMs > finishedAt + MODIFIED_AFTER_RUN_SLACK_MS ? { modifiedAfterRun: true } : {}),
+    };
+}
+
+/** 보고서의 "파일 결과" 순서. 웹뷰가 보내는 번호는 이 목록의 위치다. */
+export function reportArtifacts(log: ActionRunLog): string[] {
+    return Array.from(new Set(log.tasks.flatMap(task => task.artifacts ?? [])));
+}
+
+export interface ActionRunReportOptions {
+    /** 호스트가 그리기 직전에 {@link inspectRunArtifact}로 확인한 상태. 경로가 키다. */
+    artifacts?: ReadonlyMap<string, RunArtifactStatus>;
+    /** 열기 버튼이 있을 때만 쓰는 스크립트 nonce. 없으면 보고서는 스크립트 없이 그려진다. */
+    scriptNonce?: string;
+}
+
+/**
+ * 보고서 웹뷰의 메시지를 받는다. 웹뷰는 산출물의 **번호만** 보내고 경로는 보내지 않는다 —
+ * 호스트가 자기가 그린 목록에서 경로를 찾고 열기 직전에 다시 검사한다.
+ */
+export function handleRunReportMessages(webview: vscode.Webview, onOpenArtifact: (index: number) => void): vscode.Disposable {
+    return webview.onDidReceiveMessage((message: any) => {
+        if (!message || typeof message !== 'object') { return; }
+        if (message.command === 'openArtifact' && Number.isInteger(message.index) && message.index >= 0) {
+            onOpenArtifact(message.index);
+        }
+    });
+}
 
 const REPORT_STREAM_CHAR_LIMIT = 200_000;
 
@@ -257,15 +353,73 @@ function taskDetails(task: TaskRunLogRecord): string {
     </details>`;
 }
 
-/** 스크립트 없이 동작하는 읽기 전용 실행 보고서 HTML. */
-export function buildActionRunReportHtml(log: ActionRunLog, styleNonce: string): string {
+function viewerLabel(viewer: RunArtifactViewer): string {
+    return viewer === 'memoryMap'
+        ? t('Memory Map으로 열기', 'Open in Memory Map')
+        : t('Hex Viewer로 열기', 'Open in Hex Viewer');
+}
+
+function artifactStateNote(status: RunArtifactStatus): string | undefined {
+    switch (status.state) {
+        case 'sensitive': return t(
+            '민감한 실행 문맥에서 만든 파일이라 경로를 숨겼습니다.',
+            'The path is hidden because the file was created from sensitive runtime data.'
+        );
+        case 'outside-workspace': return t(
+            '열린 워크스페이스 폴더 밖에 있어 열 수 없습니다.',
+            'Cannot open: the file is outside the open workspace folders.'
+        );
+        case 'missing': return t(
+            '파일이 없어 열 수 없습니다. 삭제되었거나 이동되었습니다.',
+            'Cannot open: the file no longer exists. It was deleted or moved.'
+        );
+        case 'available': return status.modifiedAfterRun ? t(
+            '이 실행이 끝난 뒤 수정되었습니다. 이후 실행이 같은 경로에 썼을 수 있습니다.',
+            'Modified after this run finished. A later run may have written to the same path.'
+        ) : undefined;
+    }
+}
+
+function artifactItem(file: string, index: number, options: ActionRunReportOptions): { html: string; openable: boolean } {
+    const status = options.artifacts?.get(file);
+    const openable = !!(options.scriptNonce && status?.state === 'available' && status.viewer);
+    const label = openable ? viewerLabel(status!.viewer!) : '';
+    const button = openable
+        ? ` <button type="button" data-artifact="${index}" aria-label="${escapeHtml(`${label}: ${path.basename(file)}`)}">${escapeHtml(label)}</button>`
+        : '';
+    const note = status ? artifactStateNote(status) : undefined;
+    return {
+        html: `<li><code>${escapeHtml(file)}</code>${button}${note ? ` <span class="artifact-note">${escapeHtml(note)}</span>` : ''}</li>`,
+        openable,
+    };
+}
+
+/** 열기 버튼만 다룬다. 사용자에게 보이는 문구는 없다(모두 호스트가 그린다). */
+function artifactScript(nonce: string): string {
+    return `<script nonce="${escapeHtml(nonce)}">
+(function () {
+    const vscode = acquireVsCodeApi();
+    document.addEventListener('click', function (event) {
+        const target = event.target instanceof Element ? event.target.closest('button[data-artifact]') : null;
+        if (!target) { return; }
+        vscode.postMessage({ command: 'openArtifact', index: Number(target.getAttribute('data-artifact')) });
+    });
+})();
+</script>`;
+}
+
+/**
+ * 읽기 전용 실행 보고서 HTML. 열 수 있는 산출물이 없으면 스크립트 없이 그린다.
+ * 산출물 열기 버튼이 있으면 그 버튼 하나만 다루는 nonce 스크립트를 더한다.
+ */
+export function buildActionRunReportHtml(log: ActionRunLog, styleNonce: string, options: ActionRunReportOptions = {}): string {
     const succeeded = log.tasks.filter(task => task.status === 'success').length;
     const failedTasks = log.tasks.filter(task => isFailedStatus(task.status));
     const failed = failedTasks.length;
     const skipped = log.tasks.filter(task => task.status === 'condition-skipped' || task.status === 'not-run').length;
     const unfinished = Math.max(0, log.tasks.length - succeeded - failed - skipped);
     const diagnostics = diagnosticsTotals(log.tasks);
-    const artifacts = Array.from(new Set(log.tasks.flatMap(task => task.artifacts ?? [])));
+    const artifacts = reportArtifacts(log);
     const taskSummary = t(
         `전체 ${log.tasks.length} · 성공 ${succeeded} · 실패 ${failed} · 미실행/건너뜀 ${skipped}${unfinished > 0 ? ` · 미완료 ${unfinished}` : ''}`,
         `${log.tasks.length} total · ${succeeded} succeeded · ${failed} failed · ${skipped} not run/skipped${unfinished > 0 ? ` · ${unfinished} unfinished` : ''}`
@@ -276,10 +430,23 @@ export function buildActionRunReportHtml(log: ActionRunLog, styleNonce: string):
     const failedRow = failed > 0
         ? `<dt>${escapeHtml(t('실패한 태스크', 'Failed task(s)'))}</dt><dd class="error-text mono">${escapeHtml(failedNames)}</dd>`
         : '';
-    const artifactList = artifacts.length > 0
-        ? `<section><h2>${escapeHtml(t('파일 결과', 'File results'))}</h2><ul>${artifacts
-            .map(file => `<li><code>${escapeHtml(file)}</code></li>`).join('')}</ul></section>`
+    const artifactItems = artifacts.map((file, index) => artifactItem(file, index, options));
+    const hasOpenable = artifactItems.some(item => item.openable);
+    // 링크는 기록 당시의 파일이 아니라 그 경로의 **지금** 파일을 연다. 버튼 옆에서 미리 말한다.
+    const overwriteNotice = hasOpenable
+        ? notice(t(
+            '열기는 기록된 경로에 지금 있는 파일을 엽니다. 이후 빌드가 같은 경로에 썼다면 이 실행이 만든 파일과 다를 수 있습니다.',
+            'Open uses the file currently at the recorded path. If a later build wrote to the same path, it may differ from the file this run produced.'
+        ))
         : '';
+    const artifactList = artifacts.length > 0
+        ? `<section><h2>${escapeHtml(t('파일 결과', 'File results'))}</h2>${overwriteNotice}<ul>${artifactItems
+            .map(item => item.html).join('')}</ul></section>`
+        : '';
+    const scriptNonce = hasOpenable ? options.scriptNonce : undefined;
+    const scriptPolicy = scriptNonce ? ` script-src 'nonce-${escapeHtml(scriptNonce)}';` : '';
+    const source = runLogSource(log);
+    const sourceText = t(formatHistoryRunSource(source, 'ko'), formatHistoryRunSource(source, 'en'));
     const reason = actionReasonText(log);
     const error = reason
         ? `<section class="reason"><h2>${escapeHtml(reasonHeading(log.outcome))}</h2><p class="error-text">${escapeHtml(reason)}</p></section>`
@@ -301,7 +468,7 @@ export function buildActionRunReportHtml(log: ActionRunLog, styleNonce: string):
 <html lang="${escapeHtml(t('ko', 'en'))}">
 <head>
     <meta charset="UTF-8">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${escapeHtml(styleNonce)}';">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${escapeHtml(styleNonce)}';${scriptPolicy}">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>${escapeHtml(t('액션 실행 보고서', 'Action Run Report'))}</title>
     <style nonce="${escapeHtml(styleNonce)}">
@@ -330,6 +497,11 @@ export function buildActionRunReportHtml(log: ActionRunLog, styleNonce: string):
         .error-text { color: var(--vscode-errorForeground); }
         .notice { color: var(--vscode-descriptionForeground); border-left: 3px solid var(--vscode-editorWarning-foreground); padding-left: 10px; }
         ul { margin-top: 4px; padding-left: 22px; }
+        li { margin: 3px 0; }
+        li button { margin-left: 6px; color: var(--vscode-button-foreground); background: var(--vscode-button-background); border: 1px solid var(--vscode-button-border, transparent); border-radius: 2px; padding: 1px 8px; font: inherit; cursor: pointer; }
+        li button:hover { background: var(--vscode-button-hoverBackground); }
+        li button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+        .artifact-note { color: var(--vscode-descriptionForeground); margin-left: 6px; }
         .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
         @media (max-width: 680px) { body { padding: 20px 16px 40px; } details.task { margin-left: 0; } }
     </style>
@@ -342,6 +514,7 @@ export function buildActionRunReportHtml(log: ActionRunLog, styleNonce: string):
         <dt>${escapeHtml(t('시작', 'Started'))}</dt><dd>${escapeHtml(new Date(log.startedAt).toLocaleString())}</dd>
         <dt>${escapeHtml(t('종료', 'Finished'))}</dt><dd>${escapeHtml(new Date(log.finishedAt).toLocaleString())}</dd>
         <dt>${escapeHtml(t('소요 시간', 'Duration'))}</dt><dd>${escapeHtml(formatDuration(log.durationMs))}</dd>
+        <dt>${escapeHtml(t('실행 출처', 'Run source'))}</dt><dd>${escapeHtml(sourceText)}</dd>
         <dt>${escapeHtml(t('태스크', 'Tasks'))}</dt><dd>${escapeHtml(taskSummary)}</dd>
         ${failedRow}
         <dt>${escapeHtml(t('진단', 'Diagnostics'))}</dt><dd>${escapeHtml(diagnosticsText(diagnostics))}</dd>
@@ -356,6 +529,7 @@ export function buildActionRunReportHtml(log: ActionRunLog, styleNonce: string):
             ${log.tasks.map(taskDetails).join('\n')}
         </details>
     </section>
+    ${scriptNonce ? artifactScript(scriptNonce) : ''}
 </body>
 </html>`;
 }

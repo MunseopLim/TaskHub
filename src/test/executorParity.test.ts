@@ -17,7 +17,8 @@ import { runPipeline } from '../standalone/runner';
  * 보이는 결과가 같은지 비교한다. 두 실행기를 하나의 Core로 합치기 전의 안전망이다.
  *
  * 비교 대상은 호스트와 무관하게 관찰되는 것만 둔다: 액션 결과, 태스크별 상태·종료 코드·오류 코드·
- * 진단 개수, 캡처된 출력, 워크스페이스에 남은 파일. 오류 문구·소요 시간은 호스트별로 다르다.
+ * 진단 개수, 캡처된 출력, 기록된 산출물 경로(민감 경로는 가린 값), 워크스페이스에 남은 파일.
+ * 오류 문구·소요 시간은 호스트별로 다르다.
  * `passTheResultToNextTask`가 없는 명령은 확장이 VS Code 터미널에 띄우므로 fixture에서 쓰지 않는다.
  *
  * 차이가 있으면 확장의 동작을 기준으로 독립 실행기를 고친다. 호스트 특성상 의도한 차이는
@@ -107,6 +108,8 @@ function observe(log: ActionRunLog, root: string): Observed {
             ...(task.exitCode !== undefined ? { exitCode: task.exitCode } : {}),
             ...(task.errorCode !== undefined ? { errorCode: task.errorCode } : {}),
             ...(task.diagnostics !== undefined ? { diagnostics: task.diagnostics } : {}),
+            // 실행 보고서의 "파일 결과"와 산출물 열기가 쓰는 경로. 워크스페이스 위치만 다르므로 표기를 맞춘다.
+            ...(task.artifacts !== undefined ? { artifacts: task.artifacts.map(file => normalizePaths(file, root)) } : {}),
             output: task.output.availability === 'captured'
                 ? { stdout: normalizePaths(task.output.stdout ?? '', root), stderr: normalizePaths(task.output.stderr ?? '', root) }
                 : task.output.availability,
@@ -441,6 +444,24 @@ const INTERACTIVE_FIXTURES: Fixture[] = [
         inputs: { secret: 'hunter2' },
     },
     {
+        name: 'password 파생 파일의 산출물 경로는 가림',
+        tasks: [{ id: 'secret', type: 'inputBox', password: true } as Task,
+            { ...write('use', '${secret.value}'), allowSecretContent: true } as Task],
+        inputs: { secret: 'hunter2' },
+    },
+    {
+        name: 'password가 들어간 파일 이름도 산출물에 남기지 않음',
+        tasks: [{ id: 'secret', type: 'inputBox', password: true } as Task,
+            { id: 'named', type: 'writeFile', path: 'out-${secret.value}.txt', content: 'x', allowSecretContent: true } as Task],
+        inputs: { secret: 'hunter2' },
+    },
+    {
+        name: 'password 파생 압축 파일 경로는 가림',
+        tasks: [{ id: 'secret', type: 'inputBox', password: true } as Task,
+            { id: 'pack', type: 'zip', source: ['assets'], archive: '${secret.value}.zip' } as Task],
+        inputs: { secret: 'hunter2' },
+    },
+    {
         name: 'password 파생 명령 출력은 가림',
         tasks: [{ id: 'secret', type: 'inputBox', password: true } as Task, node('echo', ['emit.cjs', '${secret.value}'])],
         inputs: { secret: 'hunter2' },
@@ -544,6 +565,18 @@ const EXTRA_FIXTURES: Fixture[] = [
         tasks: [node('slow', ['sleep.cjs', '10000', '--print'], { timeoutSeconds: 1 })],
     },
     {
+        name: 'output.mode file로 저장한 파일을 산출물로 기록',
+        tasks: [node('save', ['emit.cjs', 'saved'], { output: { mode: 'file', filePath: 'out/saved.txt' } } as Partial<Task>)],
+    },
+    {
+        name: 'forEach로 같은 파일을 여러 번 쓰면 산출물은 한 번만 기록',
+        tasks: [{ id: 'loop', type: 'appendFile', path: 'loop.txt', content: '${each.value}\n', forEach: ['a', 'b'] } as Task],
+    },
+    {
+        name: 'switch 분기의 파일 쓰기도 산출물로 기록',
+        tasks: [{ id: 'pick', type: 'switch', on: 'x', cases: { x: { type: 'zip', source: ['assets'], archive: 'pick.zip' } } } as Task],
+    },
+    {
         name: 'password로 실패한 명령은 상세를 숨김',
         tasks: [{ id: 'secret', type: 'inputBox', password: true } as Task, node('use', ['fail.cjs', '${secret.value}'])],
         inputs: { secret: '7' },
@@ -627,4 +660,13 @@ suite('실행기 동등성 (확장 ↔ CLI·MCP)', function () {
             });
         }
     }
+
+    // 두 실행기가 모두 산출물을 빠뜨려도 위 비교는 통과한다. 기록 자체가 일어나는지 따로 고정한다.
+    test('산출물 비교는 빈 기록끼리의 일치가 아니다', async () => {
+        const byName = (name: string) => [...INTERACTIVE_FIXTURES, ...FIXTURES, ...EXTRA_FIXTURES].find(fixture => fixture.name === name)!;
+        const artifacts = (observed: Observed) => observed.tasks.map(task => task.artifacts).filter(Boolean);
+        assert.deepStrictEqual(artifacts(await runStandalone(byName('zip·unzip 내장 엔진'))),
+            [['<ws>' + path.sep + path.join('payload', 'data.txt')], ['<ws>' + path.sep + 'bundle.zip']]);
+        assert.deepStrictEqual(artifacts(await runStandalone(byName('password가 들어간 파일 이름도 산출물에 남기지 않음'))), [['***']]);
+    });
 });
