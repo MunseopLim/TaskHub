@@ -88,6 +88,7 @@ TaskHub/
 │   ├── i18n.ts                        # 다국어 지원 (한국어/영어, vscode.env.language 기반)
 │   ├── schema.ts                      # TypeScript 타입 정의
 │   ├── numberBaseHoverProvider.ts     # Number Base / SFR Bit Field / Struct Size Hover
+│   ├── preferredSourceRoot.ts         # workspace folder별 선호 소스 루트·빌드 복사본 루트 기억, 상태바, 원본/복사본 열기·비교
 │   ├── sfrBitFieldParser.ts           # SFR 비트 필드 파서
 │   ├── structSizeCalculator.ts        # 구조체 크기/레이아웃 계산
 │   ├── registerDecoder.ts             # 레지스터 비트 필드 디코더

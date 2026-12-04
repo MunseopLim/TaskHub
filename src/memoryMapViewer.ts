@@ -12,6 +12,7 @@ import { DIALOG_SCOPE, showOpenDialogWithMemory, showSaveDialogWithMemory } from
 import { openHexViewerFile } from './hexViewer';
 import { coerceToUri } from './previewOpener';
 import { filePathIdentityKey } from './pathIdentity';
+import { isPathWithin, preferredSourceRootForFile } from './preferredSourceRoot';
 import {
     DwarfLineUnsupportedFeature,
     DwarfSourceLocation,
@@ -1737,7 +1738,10 @@ interface DwarfSourceSelectionOptions {
     showWarningMessage?: (message: string) => Thenable<unknown>;
     checksumCache?: Map<string, DwarfSourceChecksumCacheEntry>;
     shownWarningKeys?: Set<string>;
-    /** P0 선호 소스 root가 구현되면 후보 정렬·초기 포커스와 이 기억 키에 함께 전달한다. */
+    /**
+     * 사용자가 고른 선호 소스 root. 같은 checksum 등급 안에서 정렬·초기 포커스와 선택 기억 키에만
+     * 쓰며, checksum 결과나 자동 선택의 근거로 쓰지 않는다.
+     */
     preferredSourceRoot?: string;
 }
 
@@ -1867,6 +1871,9 @@ export async function selectDwarfSourceCandidate(
     }
 
     const byPath = comparisonByPath ?? new Map<string, DwarfSourceChecksumComparison>();
+    const preferredSourceRoot = options.preferredSourceRoot;
+    const inPreferredRoot = (filePath: string): boolean =>
+        preferredSourceRoot !== undefined && isPathWithin(filePath, preferredSourceRoot);
     const items = uniqueCandidates.map(candidate => {
         const comparison = byPath.get(filePathIdentityKey(candidate));
         let description = path.dirname(candidate);
@@ -1884,6 +1891,9 @@ export async function selectDwarfSourceCandidate(
                 : undefined;
             detail = reason ? `${candidate} — ${reason}` : candidate;
         }
+        if (inPreferredRoot(candidate)) {
+            description = `${description} · ${t('선호 소스 루트', 'Preferred source root')}`;
+        }
         const iconPath = comparison
             ? new vscode.ThemeIcon(
                 comparison.status === 'match' ? 'check' : comparison.status === 'mismatch' ? 'warning' : 'question'
@@ -1895,7 +1905,9 @@ export async function selectDwarfSourceCandidate(
             const status = byPath.get(filePathIdentityKey(filePath))?.status;
             return status === 'match' ? 0 : status === 'unavailable' ? 1 : status === 'mismatch' ? 2 : 1;
         };
-        return rank(a.filePath) - rank(b.filePath);
+        // 선호 root는 같은 checksum 등급 안의 순서만 바꾼다. 첫 항목이 초기 포커스가 된다.
+        return rank(a.filePath) - rank(b.filePath)
+            || Number(inPreferredRoot(b.filePath)) - Number(inPreferredRoot(a.filePath));
     });
     const showQuickPick = options.showQuickPick ?? ((pickItems, pickOptions) =>
         vscode.window.showQuickPick(pickItems, pickOptions));
@@ -1967,10 +1979,12 @@ export async function openMemoryMapSourceLocation(
     }
 
     let selectedPath: string | undefined;
+    const preferredSourceRoot = preferredSourceRootForFile(elfFilePath);
     try {
         selectedPath = await selectDwarfSourceCandidate(target, candidates, rememberedSelections, {
             checksumCache,
             shownWarningKeys,
+            preferredSourceRoot,
         });
     } catch (error: unknown) {
         if (error instanceof vscode.CancellationError) {
@@ -1987,7 +2001,8 @@ export async function openMemoryMapSourceLocation(
             selectedPath = await selectDwarfSourceCandidate(
                 targetWithoutChecksum,
                 candidates,
-                rememberedSelections
+                rememberedSelections,
+                { preferredSourceRoot }
             );
             if (!selectedPath) { return; }
         } else {
