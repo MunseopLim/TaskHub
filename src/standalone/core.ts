@@ -5,7 +5,7 @@ import { locateActionSpans, runDoctorPerSource } from '../doctor';
 import { resolveWithinWorkspace } from '../pipelineUtils';
 import { buildPreviewReport } from '../previewRun';
 import type { Action, ActionItem } from '../schema';
-import { listActionRunHistory, readActionRunLog, RunLogStore, RUN_LOG_DEFAULT_MAX_FILES, RUN_LOG_DEFAULT_MAX_TOTAL_BYTES,
+import { listActionRunHistory, readActionRunLog, RunLogStore, type ActionRunLogSource, RUN_LOG_DEFAULT_MAX_FILES, RUN_LOG_DEFAULT_MAX_TOTAL_BYTES,
     RUN_LOG_DEFAULT_RETENTION_DAYS } from '../runLogStore';
 import { t } from './language';
 import { TaskHubError } from './errors';
@@ -139,10 +139,13 @@ export class Workspace {
         }
     }
 
-    /** `onOutput` shows command output while it runs; the run log still follows `captureOutput`. */
-    async run(id: string, inputs: Inputs, signal: AbortSignal, onOutput?: ConsoleListener) {
+    /**
+     * `onOutput` shows command output while it runs; the run log still follows `captureOutput`.
+     * `source` is stored in the run log so VS Code History can tell CLI and MCP runs apart.
+     */
+    async run(id: string, inputs: Inputs, signal: AbortSignal, onOutput?: ConsoleListener, source: Exclude<ActionRunLogSource, 'extension'> = 'cli') {
         this.requireTrust();
-        const result = await runPipeline(this.action(id), this.root, this.extensionPath, inputs, signal, !!this.options.captureOutput, onOutput);
+        const result = await runPipeline(this.action(id), this.root, this.extensionPath, inputs, signal, !!this.options.captureOutput, onOutput, source);
         const { actionId, startedAt, finishedAt, outcome, error } = result.log;
         // Tasks a condition turned off, with the (already redacted) reason, so a skipped step is visible without the log.
         const skipped = result.log.tasks.filter(task => task.status === 'condition-skipped')

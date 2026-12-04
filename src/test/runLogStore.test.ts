@@ -6,7 +6,13 @@ import {
     ActionRunLog,
     ActionRunLogCollector,
     appendBoundedRunCommand,
+    directTaskArtifact,
+    listActionRunHistory,
     readActionRunLog,
+    RUN_LOG_HIDDEN_ARTIFACT,
+    runLogArtifactPath,
+    runLogSource,
+    type RunLogSummaryCache,
     RUN_LOG_COMMAND_TRUNCATED_MARKER,
     RUN_LOG_ORPHAN_TEMP_AGE_MS,
     RunLogReadError,
@@ -466,6 +472,69 @@ suite('Action run log storage', () => {
         } finally {
             fs.rmSync(outside, { recursive: true, force: true });
         }
+    });
+
+    test('산출물은 TaskHub가 경로를 정한 writeFile·appendFile·zip 결과만 기록하고 민감 경로는 가린다', () => {
+        assert.strictEqual(directTaskArtifact('writeFile', { path: '/w/a.txt' }), '/w/a.txt');
+        assert.strictEqual(directTaskArtifact('appendFile', { path: '/w/a.txt' }), '/w/a.txt');
+        assert.strictEqual(directTaskArtifact('zip', { archivePath: '/w/a.zip' }), '/w/a.zip');
+        // unzip은 디렉터리를, command는 도구가 정한 파일을 만든다. 추측하지 않는다.
+        assert.strictEqual(directTaskArtifact('unzip', { outputDir: '/w/out' }), undefined);
+        assert.strictEqual(directTaskArtifact('command', { path: '/w/a.txt' }), undefined);
+        assert.strictEqual(directTaskArtifact('writeFile', undefined), undefined);
+        assert.strictEqual(directTaskArtifact('writeFile', { path: '' }), undefined);
+        assert.strictEqual(runLogArtifactPath('/w/secret-name.txt', true), RUN_LOG_HIDDEN_ARTIFACT);
+        assert.strictEqual(runLogArtifactPath('/w/a.txt', false), '/w/a.txt');
+    });
+
+    test('실행 출처를 기록하고 출처가 없거나 모르는 값이면 출처 미확인으로 읽는다', async () => {
+        const startedAt = Date.parse('2026-08-14T00:00:00.000Z');
+        const withSource = new ActionRunLogCollector('a', 'A', startedAt, [], 'mcp').finish('success', startedAt + 1);
+        assert.strictEqual(withSource.source, 'mcp');
+        assert.strictEqual(runLogSource(withSource), 'mcp');
+        // 이전 판독기와 같은 버전 1 계약이다. 출처는 선택 필드다.
+        assert.strictEqual(withSource.version, 1);
+        const legacy = sampleLog();
+        assert.ok(!('source' in legacy));
+        assert.strictEqual(runLogSource(legacy), 'unknown');
+
+        const dir = path.join(workspaceRoot, '.taskhub', 'logs', 'action-deadbeef');
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'future.log'), JSON.stringify({ ...sampleLog(), source: 'web-ui' }));
+        const future = await readActionRunLog(workspaceRoot, '.taskhub/logs/action-deadbeef/future.log');
+        assert.strictEqual(runLogSource(future), 'unknown');
+        assert.ok(!('source' in future), '모르는 출처 값을 UI까지 넘겼다');
+        fs.writeFileSync(path.join(dir, 'bad.log'), JSON.stringify({ ...sampleLog(), source: 3 }));
+        await assert.rejects(readActionRunLog(workspaceRoot, '.taskhub/logs/action-deadbeef/bad.log'),
+            (error: unknown) => error instanceof RunLogReadError && error.code === 'invalid');
+    });
+
+    test('실행 이력 요약은 출처를 담고 바뀌지 않은 로그는 캐시에서 읽는다', async () => {
+        const store = new RunLogStore(workspaceRoot);
+        const policy = { maxFiles: 10, retentionDays: 30, maxTotalBytes: 10 * 1024 * 1024 };
+        const startedAt = Date.parse('2026-08-14T00:00:00.000Z');
+        const cliLog = new ActionRunLogCollector('a', 'A', startedAt, [], 'cli').finish('failure', startedAt + 5);
+        const cli = await store.write(cliLog, policy);
+        const legacy = await store.write(sampleLog(startedAt + 100), policy);
+        const cache: RunLogSummaryCache = new Map();
+        const first = await listActionRunHistory(workspaceRoot, cache);
+        assert.deepStrictEqual(first.runs.map(run => [run.runId, run.source]),
+            [[legacy.workspaceRelativePath, 'unknown'], [cli.workspaceRelativePath, 'cli']]);
+        assert.strictEqual(cache.size, 2);
+
+        // 같은 크기·수정 시각이면 다시 파싱하지 않는다. 캐시의 요약을 바꿔 두면 그 값이 그대로 나온다.
+        const cached = cache.get(cli.workspaceRelativePath)!;
+        cache.set(cli.workspaceRelativePath, { ...cached, summary: { ...cached.summary!, actionTitle: 'from cache' } });
+        const second = await listActionRunHistory(workspaceRoot, cache);
+        assert.strictEqual(second.runs.find(run => run.runId === cli.workspaceRelativePath)?.actionTitle, 'from cache');
+
+        // 지워진 로그는 캐시에서도 빠지고, 내용이 바뀐 로그는 다시 읽는다.
+        fs.rmSync(legacy.absolutePath);
+        const rewritten = { ...cliLog, actionTitle: 'rewritten' };
+        fs.writeFileSync(cli.absolutePath, JSON.stringify(rewritten, null, 4));
+        const third = await listActionRunHistory(workspaceRoot, cache);
+        assert.deepStrictEqual(third.runs.map(run => run.actionTitle), ['rewritten']);
+        assert.deepStrictEqual([...cache.keys()], [cli.workspaceRelativePath]);
     });
 
     test('읽기 참조의 중간 디렉터리가 symlink면 워크스페이스 밖 파일을 열지 않는다', async function () {

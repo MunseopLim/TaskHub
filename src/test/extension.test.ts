@@ -4932,6 +4932,23 @@ suite('Extension Test Suite', () => {
 			assert.ok(match(context.when, 'historyItem'), '로그 없는 액션 기록에서 메뉴가 숨는다 — 발견 경로가 사라진다');
 			assert.ok(match(context.when, 'historyItem.inputs.commands'));
 			assert.ok(!match(context.when, 'historyToolItem'), '도구 열람 기록에 액션 보고서 메뉴가 붙었다');
+			assert.ok(match(context.when, 'historyRunLogItem'), 'CLI·MCP 실행 행에서 보고서 메뉴가 숨는다');
+		});
+
+		test('CLI·MCP 실행 행에는 저장된 History 전용 메뉴가 붙지 않는다', () => {
+			const manifest = JSON.parse(
+				fs.readFileSync(path.join(path.resolve(__dirname, '..', '..'), 'package.json'), 'utf-8'));
+			const forContext = (contextValue: string) => manifest.contributes.menus['view/item/context']
+				.filter((m: any) => {
+					const found = /viewItem =~ \/(.+)\//.exec(String(m.when ?? ''));
+					return String(m.when ?? '').includes('mainView.history') && found && new RegExp(found[1]).test(contextValue);
+				})
+				.map((m: any) => m.command);
+			const commands = new Set(forContext('historyRunLogItem'));
+			// 로그에서 읽은 행은 workspaceState에 없어 지울 대상이 없다. 입력·출력 메뉴는 플래그가 없어 붙지 않는다.
+			assert.ok(!commands.has('taskhub.deleteHistoryItem'), '실행 로그 행에 기록 삭제 메뉴가 붙었다');
+			assert.ok(commands.has('taskhub.viewActionRunReport'));
+			assert.ok(commands.has('taskhub.rerunFromHistory'));
 		});
 
 		test('IT-190a: 재실행은 행 클릭이 아니라 명시적 인라인·우클릭 명령으로 제공한다', () => {

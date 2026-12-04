@@ -80,6 +80,9 @@ import { registerPinnedActionCommands } from './pinnedActionCommands';
 import {
     ActionRunLogCollector,
     appendBoundedRunCommand,
+    directTaskArtifact,
+    listActionRunHistory,
+    runLogArtifactPath,
     RUN_LOG_DEFAULT_MAX_FILES,
     RUN_LOG_DEFAULT_MAX_TOTAL_BYTES,
     RUN_LOG_DEFAULT_RETENTION_DAYS,
@@ -91,6 +94,7 @@ import {
     type ActionRunLogErrorCode,
     type ActionRunLogOutcome,
     type RunLogRetentionPolicy,
+    type RunLogSummaryCache,
     type TaskRunLogOutput,
     type TaskRunLogOutputAvailability,
     type TaskRunLogDiagnostics,
@@ -4205,6 +4209,7 @@ import {
     HistoryEntry,
     HistoryItem,
     HistoryProvider,
+    historyEntryFromRunLog,
     type HistoryRunLogReference,
     isToolHistoryEntry,
     startHistoryAutoRefresh,
@@ -5575,7 +5580,7 @@ function configuredRunLog(
     );
     return {
         workspaceRoot,
-        collector: new ActionRunLogCollector(actionId, actionTitle, startedAt, tasks),
+        collector: new ActionRunLogCollector(actionId, actionTitle, startedAt, tasks, 'extension'),
         policy: {
             maxFiles,
             retentionDays,
@@ -8198,15 +8203,11 @@ async function executeSingleTask(
     //
     // identity fence(`throwIfTaskInactive`)보다 앞이다 — 타임아웃으로 이미
     // 실패로 마감된 태스크라도 파일은 실제로 쓰였으므로 기록이 사실에 맞다.
-    const directArtifact = task.type === 'writeFile' || task.type === 'appendFile'
-        ? result?.path
-        : task.type === 'zip'
-            ? result?.archivePath
-            : undefined;
-    if (typeof directArtifact === 'string') {
+    const directArtifact = directTaskArtifact(task.type, result);
+    if (directArtifact) {
         runLogCollector?.recordArtifact(
             task.id,
-            taskUsesSensitiveData || taskProducesSecret ? SECRET_PLACEHOLDER : directArtifact
+            runLogArtifactPath(directArtifact, taskUsesSensitiveData || taskProducesSecret)
         );
     }
 
@@ -8365,10 +8366,7 @@ async function executeSingleTask(
                     );
                     notifySecretFileWrite(task.id, displayPath);
                 }
-                runLogCollector?.recordArtifact(
-                    task.id,
-                    secretDerived ? SECRET_PLACEHOLDER : safeOutputPath
-                );
+                runLogCollector?.recordArtifact(task.id, runLogArtifactPath(safeOutputPath, secretDerived));
                 break;
             }
             case 'terminal':
@@ -11084,6 +11082,44 @@ function normalizedWorkspacePath(value: string): string {
     return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+/** 워크스페이스 폴더별 실행 로그 요약. History를 다시 그릴 때 바뀌지 않은 로그를 다시 읽지 않는다. */
+const runLogSummaryCaches = new Map<string, RunLogSummaryCache>();
+
+/**
+ * 열려 있는 워크스페이스 폴더의 실행 로그에서 History에 더할 CLI·MCP·출처 미확인 실행을 읽는다.
+ *
+ * **신뢰한 워크스페이스에서만 읽는다.** 로그 파일은 저장소에 함께 들어올 수 있는 워크스페이스
+ * 데이터라, 신뢰하지 않은 폴더가 실제로 실행되지 않은 기록을 History에 끼워 넣지 못하게 한다.
+ */
+async function loadRunLogHistoryEntries(): Promise<HistoryEntry[]> {
+    if (!vscode.workspace.isTrusted) { return []; }
+    const entries: HistoryEntry[] = [];
+    const folders = (vscode.workspace.workspaceFolders ?? []).filter(folder => folder.uri.scheme === 'file');
+    for (const key of runLogSummaryCaches.keys()) {
+        if (!folders.some(folder => folder.uri.toString() === key)) { runLogSummaryCaches.delete(key); }
+    }
+    for (const folder of folders) {
+        const key = folder.uri.toString();
+        let cache = runLogSummaryCaches.get(key);
+        if (!cache) {
+            cache = new Map();
+            runLogSummaryCaches.set(key, cache);
+        }
+        let runs;
+        try {
+            ({ runs } = await listActionRunHistory(folder.uri.fsPath, cache));
+        } catch (error) {
+            // 폴더 하나의 로그 디렉터리가 안전하지 않거나 읽을 수 없어도 다른 폴더의 실행은 보여 준다.
+            outputChannel.appendLine(`[History Warning] Skipped run logs in ${folder.uri.fsPath}: ${error instanceof Error ? error.message : String(error)}`);
+            continue;
+        }
+        for (const run of runs) {
+            if (run.source !== 'extension') { entries.push(historyEntryFromRunLog(run, key)); }
+        }
+    }
+    return entries;
+}
+
 function currentWorkspaceRootForRunLog(reference: HistoryRunLogReference): string | undefined {
     let referencedUri: vscode.Uri;
     try {
@@ -11103,6 +11139,41 @@ function currentWorkspaceRootForRunLog(reference: HistoryRunLogReference): strin
  * 앞으로 가져온다 (`hexViewer`·`jsonEditor` 와 같은 규약).
  */
 const actionRunReportPanels = new Map<string, vscode.WebviewPanel>();
+
+/** 보고서 패널마다 마지막으로 그린 산출물 목록. 웹뷰가 보낸 번호를 이 목록에서 경로로 바꾼다. */
+const actionRunReportArtifacts = new WeakMap<vscode.WebviewPanel, { entry: HistoryEntry; artifacts: string[]; finishedAt: number }>();
+
+/** 활성화 때 설정된다. Memory Map·Hex Viewer를 열고 도구 기록을 남기는 데 확장 컨텍스트가 필요하다. */
+let runReportArtifactOpener: ((filePath: string, viewer: import('./actionRunReport').RunArtifactViewer) => Promise<void>) | undefined;
+
+function currentWorkspaceFileRoots(): string[] {
+    return (vscode.workspace.workspaceFolders ?? [])
+        .filter(folder => folder.uri.scheme === 'file')
+        .map(folder => folder.uri.fsPath);
+}
+
+/**
+ * 보고서의 산출물 열기. 보고서를 그린 뒤 파일이 지워지거나 바뀌었을 수 있으므로 **열기 직전에 다시 검사**하고,
+ * 열 수 없게 됐으면 이유를 알린 뒤 보고서를 다시 그려 버튼을 거둔다.
+ */
+async function openRunReportArtifact(panel: vscode.WebviewPanel, index: number): Promise<void> {
+    const state = actionRunReportArtifacts.get(panel);
+    const filePath = state?.artifacts[index];
+    if (!state || filePath === undefined || !runReportArtifactOpener) { return; }
+    const report = require('./actionRunReport') as typeof import('./actionRunReport');
+    const status = report.inspectRunArtifact(filePath, currentWorkspaceFileRoots(), state.finishedAt);
+    if (status?.state !== 'available' || !status.viewer) {
+        const message = status?.state === 'missing'
+            ? t(`파일이 없어 열 수 없습니다. 삭제되었거나 이동되었습니다: ${filePath}`, `Cannot open the file because it no longer exists. It was deleted or moved: ${filePath}`)
+            : status?.state === 'outside-workspace'
+                ? t(`열린 워크스페이스 폴더 밖의 파일은 열지 않습니다: ${filePath}`, `Files outside the open workspace folders are not opened: ${filePath}`)
+                : t('이 파일은 보고서에서 열 수 없습니다.', 'This file cannot be opened from the report.');
+        vscode.window.showWarningMessage(message);
+        await showActionRunReport(state.entry);
+        return;
+    }
+    await runReportArtifactOpener(filePath, status.viewer);
+}
 
 function actionRunReportKey(entry: HistoryEntry): string {
     return `${entry.actionId}\0${entry.timestamp}`;
@@ -11254,13 +11325,33 @@ export async function showActionRunReport(entry: HistoryEntry): Promise<void> {
         );
         if (!existing) {
             actionRunReportPanels.set(key, panel);
+            const messages = (require('./actionRunReport') as typeof import('./actionRunReport'))
+                .handleRunReportMessages(panel.webview, index => { void openRunReportArtifact(panel, index); });
             panel.onDidDispose(() => {
+                messages.dispose();
+                actionRunReportArtifacts.delete(panel);
                 if (actionRunReportPanels.get(key) === panel) {
                     actionRunReportPanels.delete(key);
                 }
             });
         }
-        panel.webview.html = buildActionRunReportHtml(log, randomBytes(16).toString('hex'));
+        const report = require('./actionRunReport') as typeof import('./actionRunReport');
+        const artifacts = report.reportArtifacts(log);
+        const roots = currentWorkspaceFileRoots();
+        const statuses = new Map<string, import('./actionRunReport').RunArtifactStatus>();
+        for (const file of artifacts) {
+            const status = report.inspectRunArtifact(file, roots, log.finishedAt);
+            if (status) { statuses.set(file, status); }
+        }
+        const openable = runReportArtifactOpener !== undefined
+            && Array.from(statuses.values()).some(status => status.state === 'available');
+        // 열 수 있는 산출물이 있을 때만 스크립트를 켠다. 그 스크립트는 번호를 보내는 버튼 하나만 다룬다.
+        panel.webview.options = { enableScripts: openable, localResourceRoots: [] };
+        actionRunReportArtifacts.set(panel, { entry, artifacts, finishedAt: log.finishedAt });
+        panel.webview.html = buildActionRunReportHtml(log, randomBytes(16).toString('hex'), {
+            artifacts: statuses,
+            scriptNonce: openable ? randomBytes(16).toString('hex') : undefined,
+        });
         panel.reveal(panel.viewColumn ?? vscode.ViewColumn.Beside, false);
     } catch (error) {
         if (error instanceof RunLogReadError && error.code === 'missing') {
@@ -11396,13 +11487,30 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(new vscode.Disposable(() => shutdownRegexWorkerPool()));
     const workspaceLinkViewProvider = new LinkViewProvider();
     const favoriteViewProvider = new FavoriteViewProvider(context);
-    const historyProvider = new HistoryProvider(context);
+    const historyProvider = new HistoryProvider(context, {
+        loadRunLogEntries: loadRunLogHistoryEntries,
+        onRunLogLoadError: error => outputChannel.appendLine(
+            `[History Warning] Could not read workspace run logs: ${error instanceof Error ? error.message : String(error)}`
+        ),
+    });
     try {
         await historyProvider.recoverInterruptedRuns();
     } catch (error) {
         // 저장소 오류가 다른 도구의 활성화까지 막지 않게 한다.
         outputChannel.appendLine(`[History Warning] Failed to recover interrupted runs: ${error instanceof Error ? error.message : String(error)}`);
     }
+    runReportArtifactOpener = async (filePath, viewer) => {
+        if (viewer === 'memoryMap') {
+            const config = loadMemoryMapConfigForResource(vscode.Uri.file(filePath));
+            await withMemoryMapAnalysisProgress(filePath, () => openMemoryMapPanel(
+                context, filePath, config, entry => recordMemoryMapHistory(historyProvider, entry)));
+            return;
+        }
+        if (await openHexViewerFile(context, filePath)) {
+            recordHexViewerHistory(historyProvider, { filePath, fileName: path.basename(filePath) });
+        }
+    };
+    context.subscriptions.push(new vscode.Disposable(() => { runReportArtifactOpener = undefined; }));
     context.subscriptions.push(
         mainViewProvider,
         workspaceLinkViewProvider,
@@ -11443,6 +11551,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     //   2. onDidChangeVisibility — covers users who switch sidebar views
     //      and come back; ensures fresh time the moment they look.
     context.subscriptions.push(startHistoryAutoRefresh(historyProvider, 60 * 60 * 1000));
+    // CLI·MCP가 같은 워크스페이스에 로그를 쓰면 History에 바로 나타나게 한다. 확장 자신의 로그도
+    // 이 이벤트를 내지만 그 실행은 이미 History 항목이 있어 한 행으로 합쳐진다.
+    {
+        const runLogWatcher = vscode.workspace.createFileSystemWatcher(`**/${RUN_LOG_DIRECTORY}/*/*.log`);
+        const refreshFromRunLogs = debounce(() => historyProvider.refresh(), 500);
+        context.subscriptions.push(
+            runLogWatcher,
+            runLogWatcher.onDidCreate(refreshFromRunLogs.run),
+            runLogWatcher.onDidDelete(refreshFromRunLogs.run),
+            runLogWatcher.onDidChange(refreshFromRunLogs.run),
+            vscode.workspace.onDidChangeWorkspaceFolders(refreshFromRunLogs.run),
+            vscode.workspace.onDidGrantWorkspaceTrust(refreshFromRunLogs.run),
+            new vscode.Disposable(() => refreshFromRunLogs.cancel())
+        );
+    }
     context.subscriptions.push(historyProvider.view.onDidChangeVisibility(e => {
         if (e.visible) { historyProvider.refresh(); }
     }));

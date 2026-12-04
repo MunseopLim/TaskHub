@@ -37,6 +37,23 @@ export interface ToolHistoryEntryOptions {
     memoryMapConfig?: { regions?: HistoryToolMemoryRegion[]; linkerFilePath?: string };
 }
 
+/**
+ * 실행을 시작한 호스트. 저장된 History 항목은 모두 확장 실행이라 이 값을 두지 않는다.
+ * CLI·MCP 실행은 워크스페이스의 실행 로그에서 읽어 표시하며, 출처 필드가 없는 이전 로그는 `unknown`이다.
+ */
+export type HistoryRunSource = 'extension' | 'cli' | 'mcp' | 'unknown';
+
+/** History가 실행 로그 목록에서 읽는 요약. `runLogStore.listActionRunHistory`의 한 행과 같은 모양이다. */
+export interface RunLogHistorySummary {
+    runId: string;
+    actionId: string;
+    actionTitle: string;
+    startedAt: number;
+    finishedAt: number;
+    outcome: 'success' | 'failure' | 'stopped' | 'cancelled';
+    source: HistoryRunSource;
+}
+
 export interface HistoryRunLogReference {
     /** 실행 당시 로그를 저장한 workspace folder의 file URI. */
     workspaceFolderUri: string;
@@ -137,6 +154,10 @@ export interface HistoryEntry {
      * with another action.
      */
     actionPath?: string[];
+    /**
+     * 실행 로그에서 읽어 만든 항목에만 있다(workspaceState에 저장하지 않는다). 없으면 확장 실행이다.
+     */
+    runSource?: HistoryRunSource;
 }
 
 /** 사용자 정의 task id(`__proto__` 포함)를 own property로 보존하는 일반 객체 복사. */
@@ -151,6 +172,87 @@ function copyTaskRecord<T>(source: Record<string, T>): Record<string, T> {
         });
     }
     return target;
+}
+
+/** 실행 로그에서 읽은 CLI·MCP·출처 미확인 실행인지. 이런 행은 저장하지 않으므로 삭제·입력 재사용이 없다. */
+export function isRunLogHistoryEntry(entry: HistoryEntry | undefined): boolean {
+    return !!entry?.runSource && entry.runSource !== 'extension';
+}
+
+export function historyRunSource(entry: HistoryEntry): HistoryRunSource {
+    return entry.runSource ?? 'extension';
+}
+
+/** 행·툴팁·보고서에 쓰는 출처 이름. 제품명은 번역하지 않는다. */
+export function formatHistoryRunSource(source: HistoryRunSource, lang: 'ko' | 'en' = 'ko'): string {
+    switch (source) {
+        case 'extension': return 'VS Code';
+        case 'cli': return 'CLI';
+        case 'mcp': return 'MCP';
+        case 'unknown': return lang === 'ko' ? '출처 미확인' : 'Unknown source';
+    }
+}
+
+/** 실행 로그 한 행을 History 항목으로 옮긴다. 로그를 연 보고서가 같은 실행인지 확인할 수 있게 시작 시각을 그대로 쓴다. */
+export function historyEntryFromRunLog(summary: RunLogHistorySummary, workspaceFolderUri: string): HistoryEntry {
+    const status: HistoryEntry['status'] = summary.outcome === 'success'
+        ? 'success'
+        : summary.outcome === 'failure' ? 'failure' : 'cancelled';
+    return {
+        entryType: 'action',
+        actionId: summary.actionId,
+        actionTitle: summary.actionTitle,
+        timestamp: summary.startedAt,
+        status,
+        // CLI·MCP의 취소는 Ctrl+C나 클라이언트의 요청 취소다. 프롬프트를 닫은 것이 아니다.
+        ...(status === 'cancelled' ? { cancelKind: 'stopped' as const } : {}),
+        durationMs: Math.max(0, summary.finishedAt - summary.startedAt),
+        runLog: { workspaceFolderUri, relativePath: summary.runId },
+        runSource: summary.source,
+    };
+}
+
+function runLogKey(reference: HistoryRunLogReference): string {
+    return `${reference.workspaceFolderUri}\0${reference.relativePath}`;
+}
+
+/**
+ * 저장된 History와 실행 로그에서 읽은 항목을 한 목록으로 합친다.
+ *
+ * - 확장이 기록한 실행은 History 항목이 이미 로그를 가리키므로 같은 실행이 두 행이 되지 않게 뺀다.
+ *   출처가 `extension`인 로그는 다른 창의 실행이거나 보관 개수로 정리된 기록이라 다시 꺼내지 않는다.
+ * - 최신순으로 섞은 뒤 `maxItems`를 적용하되, 저장된 실행 중 항목은 남긴다(`addHistoryEntry`와 같은 규칙).
+ * - 로그에서 읽은 항목이 없으면 저장된 목록을 그대로 돌려준다.
+ */
+export function mergeRunLogHistory(
+    stored: readonly HistoryEntry[],
+    fromLogs: readonly HistoryEntry[],
+    maxItems: number
+): HistoryEntry[] {
+    const referenced = new Set<string>();
+    const identities = new Set<string>();
+    for (const entry of stored) {
+        if (entry.runLog) { referenced.add(runLogKey(entry.runLog)); }
+        identities.add(`${entry.actionId}\0${entry.timestamp}`);
+    }
+    const extra = fromLogs.filter(entry =>
+        isRunLogHistoryEntry(entry)
+        && !(entry.runLog && referenced.has(runLogKey(entry.runLog)))
+        && !identities.has(`${entry.actionId}\0${entry.timestamp}`)
+    );
+    if (extra.length === 0) { return [...stored]; }
+    const merged = [...stored, ...extra]
+        .map((entry, index) => ({ entry, index }))
+        .sort((a, b) => b.entry.timestamp - a.entry.timestamp || a.index - b.index)
+        .map(item => item.entry);
+    let excess = merged.length - Math.max(1, Math.floor(maxItems));
+    for (let index = merged.length - 1; index >= 0 && excess > 0; index--) {
+        if (merged[index].status !== 'running') {
+            merged.splice(index, 1);
+            excess--;
+        }
+    }
+    return merged;
 }
 
 export function isToolHistoryEntry(entry: HistoryEntry | undefined): entry is HistoryEntry & { entryType: 'tool'; tool: HistoryToolMetadata } {
@@ -405,7 +507,10 @@ export function buildHistoryItemAriaLabel(
     const durationPart = entry.durationMs !== undefined
         ? ` · ${formatDuration(entry.durationMs)}`
         : '';
-    return `${displayLabel}, ${statusWord}, ${timeText}${durationPart}`;
+    const sourcePart = isRunLogHistoryEntry(entry)
+        ? `, ${formatHistoryRunSource(historyRunSource(entry), lang)}`
+        : '';
+    return `${displayLabel}, ${statusWord}, ${timeText}${durationPart}${sourcePart}`;
 }
 
 /**
@@ -564,7 +669,9 @@ export class HistoryItem extends vscode.TreeItem {
         if (hasInputs) { flags.push('inputs'); }
         if (entry.output) { flags.push('output'); }
         if (hasCommands) { flags.push('commands'); }
-        const baseContext = isToolEntry ? 'historyToolItem' : 'historyItem';
+        const fromRunLog = isRunLogHistoryEntry(entry);
+        // 실행 로그에서 읽은 행은 저장된 History가 아니므로 삭제 메뉴가 없다. 보고서와 다시 실행만 제공한다.
+        const baseContext = isToolEntry ? 'historyToolItem' : fromRunLog ? 'historyRunLogItem' : 'historyItem';
         this.contextValue = flags.length > 0 ? `${baseContext}.${flags.join('.')}` : baseContext;
 
         const date = new Date(entry.timestamp);
@@ -590,14 +697,20 @@ export class HistoryItem extends vscode.TreeItem {
         // 팔레트 쪽이고 트리 행에는 상태 단어가 없어서, **스크린 리더 사용자는
         // 듣는 구분을 시각 사용자는 못 보는** 역전이 생겼다. 툴팁에 한 줄 더해
         // 그 역전을 없앤다 (행을 더 어지럽히지 않는 자리다).
-        const cancelLine = entry.status === 'cancelled'
+        const cancelLine = entry.status === 'cancelled' && fromRunLog
+            ? t('중지됨 (실행이 취소되었습니다)\n', 'Stopped (the run was cancelled)\n')
+            : entry.status === 'cancelled'
             ? (entry.cancelKind === 'prompt'
                 ? t('취소됨 (프롬프트를 닫았습니다)\n', 'Cancelled (a prompt was dismissed)\n')
                 : entry.cancelKind === 'interrupted'
                     ? t('추적 중단 (이전 세션이 끝나 실행 결과를 확인할 수 없습니다)\n', 'Interrupted (the previous session ended; the execution outcome is unknown)\n')
                     : t('중지됨 (Stop)\n', 'Stopped (Stop button)\n'))
             : '';
-        this.tooltip = `${pathLine}${cancelLine}${isToolEntry
+        const sourceLine = isToolEntry
+            ? ''
+            : t(`실행 출처: ${formatHistoryRunSource(historyRunSource(entry), 'ko')}\n`,
+                `Run source: ${formatHistoryRunSource(historyRunSource(entry), 'en')}\n`);
+        this.tooltip = `${pathLine}${cancelLine}${sourceLine}${isToolEntry
             ? t(`연 시각: ${date.toLocaleString()}`, `Opened at: ${date.toLocaleString()}`)
             : t(`실행 시각: ${date.toLocaleString()}`, `Executed at: ${date.toLocaleString()}`)}`;
 
@@ -617,8 +730,10 @@ export class HistoryItem extends vscode.TreeItem {
         const lang: 'ko' | 'en' = vscode.env.language.startsWith('ko') ? 'ko' : 'en';
         const now = Date.now();
         const badge = formatLastRunBadge(entry, now, lang);
-        if (badge) {
-            this.description = badge;
+        // 확장 실행에는 출처를 붙이지 않는다 — 대부분의 행이 그렇고, 다른 출처만 눈에 띄면 된다.
+        const sourceBadge = fromRunLog ? formatHistoryRunSource(historyRunSource(entry), lang) : undefined;
+        if (badge || sourceBadge) {
+            this.description = [badge, sourceBadge].filter(Boolean).join(' · ');
         }
         this.accessibilityInformation = {
             label: buildHistoryItemAriaLabel(entry, displayLabel ?? entry.actionTitle, now, lang)
@@ -636,6 +751,13 @@ export class HistoryItem extends vscode.TreeItem {
                 title: t('다시 열기', 'Open again'),
                 arguments: [this.entry]
             };
+        } else if (fromRunLog) {
+            // CLI·MCP 실행은 보고서가 이 행으로 볼 수 있는 전부다. 보고서 열기는 아무것도 다시 실행하지 않는다.
+            this.command = {
+                command: 'taskhub.viewActionRunReport',
+                title: t('실행 보고서 보기', 'View Run Report'),
+                arguments: [this]
+            };
         }
     }
 
@@ -651,9 +773,18 @@ export class HistoryProvider implements vscode.TreeDataProvider<HistoryItem>, vs
     private historyKey = 'taskhub.actionHistory';
     private saveErrorReported = false;
 
+    /** 마지막으로 그린 행 수. 실행 로그에서 읽은 행이 있으면 저장된 항목 수와 다르다. */
+    private displayedCount: number | undefined;
+    private runLogLoadErrorReported = false;
+
     constructor(
         private context: vscode.ExtensionContext,
-        private readonly options: { getMaxItems?: () => number } = {}
+        private readonly options: {
+            getMaxItems?: () => number;
+            /** 워크스페이스 실행 로그에서 CLI·MCP 실행을 읽는다. 없으면 저장된 History만 보인다. */
+            loadRunLogEntries?: () => Promise<HistoryEntry[]>;
+            onRunLogLoadError?: (error: unknown) => void;
+        } = {}
     ) {}
 
     refresh(): void {
@@ -667,8 +798,8 @@ export class HistoryProvider implements vscode.TreeDataProvider<HistoryItem>, vs
 
     private updateTitle(): void {
         if (this.view) {
-            const history = this.getHistory();
-            this.view.title = t(`실행 기록 (${history.length})`, `History (${history.length})`);
+            const count = this.displayedCount ?? this.getHistory().length;
+            this.view.title = t(`실행 기록 (${count})`, `History (${count})`);
         }
     }
 
@@ -676,16 +807,33 @@ export class HistoryProvider implements vscode.TreeDataProvider<HistoryItem>, vs
         return element;
     }
 
-    getChildren(element?: HistoryItem): Thenable<HistoryItem[]> {
-        if (!element) {
-            const history = this.getHistory();
-            // Refresh the view title (count) lazily — activation no longer
-            // calls refresh(), so we update here on the first render.
-            this.updateTitle();
-            const labels = computeDisambiguatedHistoryLabels(history);
-            return Promise.resolve(history.map((entry, idx) => new HistoryItem(entry, labels[idx])));
+    async getChildren(element?: HistoryItem): Promise<HistoryItem[]> {
+        if (element) { return []; }
+        const history = await this.getDisplayedHistory();
+        // Refresh the view title (count) lazily — activation no longer
+        // calls refresh(), so we update here on the first render.
+        this.displayedCount = history.length;
+        this.updateTitle();
+        const labels = computeDisambiguatedHistoryLabels(history);
+        return history.map((entry, idx) => new HistoryItem(entry, labels[idx]));
+    }
+
+    /** 패널에 보이는 순서의 항목. 저장된 History에 워크스페이스 실행 로그의 CLI·MCP 실행을 더한다. */
+    async getDisplayedHistory(): Promise<HistoryEntry[]> {
+        const stored = this.getHistory();
+        if (!this.options.loadRunLogEntries) { return stored; }
+        let fromLogs: HistoryEntry[];
+        try {
+            fromLogs = await this.options.loadRunLogEntries();
+        } catch (error) {
+            // 로그 폴더 하나를 읽지 못해도 저장된 History는 그대로 보여야 한다.
+            if (!this.runLogLoadErrorReported) {
+                this.runLogLoadErrorReported = true;
+                this.options.onRunLogLoadError?.(error);
+            }
+            return stored;
         }
-        return Promise.resolve([]);
+        return mergeRunLogHistory(stored, fromLogs, this.getMaxItems());
     }
 
     getHistory(): HistoryEntry[] {

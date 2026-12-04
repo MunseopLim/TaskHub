@@ -34,6 +34,7 @@ interface WebviewSource {
 }
 
 const WEBVIEWS: WebviewSource[] = [
+    { file: 'src/actionRunReport.ts', handlerAnchor: 'onDidReceiveMessage' },
     { file: 'src/hexConverter.ts', handlerAnchor: 'onDidReceiveMessage' },
     { file: 'src/hexViewer.ts', handlerAnchor: 'onDidReceiveMessage' },
     { file: 'src/jsonEditor.ts', handlerAnchor: 'onDidReceiveMessage' },

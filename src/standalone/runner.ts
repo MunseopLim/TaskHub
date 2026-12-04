@@ -12,7 +12,7 @@ import { applyOutputCapture, buildForEachValue, buildTaskGraph, expandArgTemplat
 import { runPipelineEngine, type PipelineTaskAttempt } from '../pipelineEngine';
 import { mergeProcessEnvironment } from '../processEnvironment';
 import { parsePickLines } from '../quickPickValues';
-import { ActionRunLogCollector, type TaskRunLogOutput } from '../runLogStore';
+import { ActionRunLogCollector, directTaskArtifact, runLogArtifactPath, type ActionRunLogSource, type TaskRunLogOutput } from '../runLogStore';
 import type { ActionItem, Action, Task } from '../schema';
 import { aggregateForEachResults, transformString, writeTaskFile } from '../taskValues';
 import { TaskHubError } from './errors';
@@ -249,6 +249,7 @@ async function executeBody(task: Task, context: Result, exec: Execution): Promis
     } else if (task.type === 'writeFile' || task.type === 'appendFile') {
         checkSecretWrite();
         result = writeTaskFile(t, task, context, [exec.root], exec.root, task.type === 'appendFile', exec.sensitive);
+        recordArtifact(task, exec, directTaskArtifact(task.type, result));
     } else if (task.type === 'zip' || task.type === 'unzip') {
         // The extension's rules: zip names its archive itself, unzip may take it from an earlier result.
         const locations = task.type === 'unzip'
@@ -268,6 +269,7 @@ async function executeBody(task: Task, context: Result, exec: Execution): Promis
             if (tool !== undefined) { await processTask(false, tool, ['a', archive, ...sources], false); }
             else { await createZipArchive(archive, sources, { signal: exec.signal }); }
             result = { archivePath: archive };
+            recordArtifact(task, exec, directTaskArtifact(task.type, result));
         } else {
             const outputDir = path.resolve(cwd, locations.destination ?? path.dirname(archive));
             if (tool !== undefined) { await processTask(false, tool, ['x', archive, '-o' + outputDir, '-aoa'], false); }
@@ -288,16 +290,21 @@ async function executeBody(task: Task, context: Result, exec: Execution): Promis
         if (task.output.mode === 'file') {
             checkSecretWrite();
             const overwrite = task.output.overwrite;
-            writeWorkspaceFileSync(expand(task.output.filePath ?? ''), [exec.root], exec.root, content, {
+            recordArtifact(task, exec, writeWorkspaceFileSync(expand(task.output.filePath ?? ''), [exec.root], exec.root, content, {
                 overwrite: typeof overwrite === 'string' ? expand(overwrite).trim().toLowerCase() === 'true' : overwrite === true,
                 mode: exec.sensitive ? 0o600 : undefined,
-            });
+            }));
         } else if (exec.captureOutput && !exec.sensitive) {
             output = { availability: 'captured', stdout: content, stderr: output?.stderr };
         }
     }
     recordTaskOutput(task, exec, output);
     return result;
+}
+
+/** A file TaskHub wrote, logged as the extension does. In a sensitive context the path is hidden too. */
+function recordArtifact(task: Task, exec: Execution, filePath: string | undefined) {
+    if (filePath) { exec.log.recordArtifact(task.id, runLogArtifactPath(filePath, exec.sensitive)); }
 }
 
 function recordDiagnostics(task: Task, exec: Execution, stdout: string, stderr: string) {
@@ -364,8 +371,9 @@ function maskLeaves(value: unknown): unknown {
 /** Upper bound of the combined task results kept for later tasks. */
 const TOTAL_RESULT_LIMIT = 64 * 1024 * 1024;
 
+/** `source` records which host started the run; the parity test leaves it out, as the extension's collector there does. */
 export async function runPipeline(item: Runnable, root: string, extensionPath: string, inputs: Inputs,
-    signal: AbortSignal, captureOutput: boolean, onOutput?: ConsoleListener) {
+    signal: AbortSignal, captureOutput: boolean, onOutput?: ConsoleListener, source?: ActionRunLogSource) {
     const tasks = item.action.tasks;
     const issues = executionIssues(tasks);
     if (issues.length) { throw new TaskHubError(2, issues.join('\n')); }
@@ -387,7 +395,7 @@ export async function runPipeline(item: Runnable, root: string, extensionPath: s
         if (task.password && typeof value === 'string' && value) { secrets.add(value); }
     }
     const builtins = attachPipelineTaskIds(buildBuiltinVariableContext({ workspaceFolder: root, extensionPath, strict: true }), ids);
-    const log = new ActionRunLogCollector(item.id, item.title, Date.now(), tasks);
+    const log = new ActionRunLogCollector(item.id, item.title, Date.now(), tasks, source);
     const sensitive = new Set<string>();
     const stepResults: Result = Object.create(null);
     const stop = new AbortController();

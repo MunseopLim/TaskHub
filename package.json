@@ -4,7 +4,7 @@
   "description": "%extension.description%",
   "icon": "media/h_icon.png",
   "publisher": "Munseop",
-  "version": "0.9.11",
+  "version": "0.9.12",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -1362,12 +1362,12 @@
         },
         {
           "command": "taskhub.rerunFromHistory",
-          "when": "view == mainView.history && viewItem =~ /^historyItem/",
+          "when": "view == mainView.history && viewItem =~ /^(historyItem|historyRunLogItem)/",
           "group": "inline@0"
         },
         {
           "command": "taskhub.rerunFromHistory",
-          "when": "view == mainView.history && viewItem =~ /^historyItem/",
+          "when": "view == mainView.history && viewItem =~ /^(historyItem|historyRunLogItem)/",
           "group": "context@0"
         },
         {
@@ -1392,7 +1392,7 @@
         },
         {
           "command": "taskhub.viewActionRunReport",
-          "when": "view == mainView.history && viewItem =~ /^historyItem/",
+          "when": "view == mainView.history && viewItem =~ /^(historyItem|historyRunLogItem)/",
           "group": "context@3"
         },
         {

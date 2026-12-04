@@ -1,5 +1,8 @@
 import * as assert from 'assert';
-import { buildActionRunReportHtml } from '../actionRunReport';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { buildActionRunReportHtml, inspectRunArtifact, reportArtifacts, runArtifactViewer, type RunArtifactStatus } from '../actionRunReport';
 import { t } from '../i18n';
 import { type ActionRunLog, serializeActionRunLog } from '../runLogStore';
 
@@ -234,6 +237,96 @@ suite('Action Run Report', () => {
         assert.ok(/<div class="table-scroll" role="region" tabindex="0"/.test(html));
         assert.ok(!/table\s*{[^}]*display:\s*block/.test(html), 'display:block on <table> strips its role');
         assert.ok(html.includes('<th scope="col">') || html.includes('<th scope="col"><span'));
+    });
+
+    test('실행 출처를 보여 주고 출처 필드가 없는 이전 로그는 출처 미확인으로 적는다', () => {
+        const legacy = buildActionRunReportHtml(sampleLog(), 'n');
+        assert.ok(legacy.includes(escapeExpected(t('출처 미확인', 'Unknown source'))));
+        const cli = buildActionRunReportHtml({ ...sampleLog(), source: 'cli' }, 'n');
+        assert.ok(cli.includes('<dd>CLI</dd>'));
+        assert.ok(buildActionRunReportHtml({ ...sampleLog(), source: 'mcp' }, 'n').includes('<dd>MCP</dd>'));
+        assert.ok(buildActionRunReportHtml({ ...sampleLog(), source: 'extension' }, 'n').includes('<dd>VS Code</dd>'));
+    });
+
+    test('산출물 확장자로 열 도구를 고른다', () => {
+        assert.strictEqual(runArtifactViewer('/w/app.ELF'), 'memoryMap');
+        assert.strictEqual(runArtifactViewer('/w/app.axf'), 'memoryMap');
+        assert.strictEqual(runArtifactViewer('/w/app.bin'), 'hexViewer');
+        assert.strictEqual(runArtifactViewer('/w/app.hex'), 'hexViewer');
+        assert.strictEqual(runArtifactViewer('/w/app.zip'), undefined);
+        assert.strictEqual(runArtifactViewer('***'), undefined);
+    });
+
+    test('열 수 있는 산출물에만 버튼과 nonce 스크립트를 넣는다', () => {
+        const log = sampleLog();
+        log.tasks[0].artifacts = ['/w/app.elf', '/w/gone.bin', '/w/notes.txt'];
+        const statuses = new Map<string, RunArtifactStatus>([
+            ['/w/app.elf', { state: 'available', viewer: 'memoryMap', modifiedAfterRun: true }],
+            ['/w/gone.bin', { state: 'missing', viewer: 'hexViewer' }],
+            ['***', { state: 'sensitive' }],
+        ]);
+        const html = buildActionRunReportHtml(log, 'style-n', { artifacts: statuses, scriptNonce: 'script-n' });
+        assert.deepStrictEqual(reportArtifacts(log), ['/w/app.elf', '/w/gone.bin', '/w/notes.txt', '***']);
+        // 웹뷰는 경로가 아니라 목록의 위치만 보낸다.
+        assert.ok(html.includes('data-artifact="0"'));
+        assert.ok(!html.includes('data-artifact="1"'), '삭제된 파일에 열기 버튼이 붙었다');
+        assert.ok(!html.includes('data-artifact="3"'), '가려진 경로에 열기 버튼이 붙었다');
+        assert.strictEqual((html.match(/<button /g) ?? []).length, 1);
+        assert.ok(html.includes(escapeExpected(t('Memory Map으로 열기', 'Open in Memory Map'))));
+        assert.ok(html.includes(escapeExpected(t('파일이 없어 열 수 없습니다. 삭제되었거나 이동되었습니다.', 'Cannot open: the file no longer exists. It was deleted or moved.'))));
+        assert.ok(html.includes(escapeExpected(t('민감한 실행 문맥에서 만든 파일이라 경로를 숨겼습니다.', 'The path is hidden because the file was created from sensitive runtime data.'))));
+        assert.ok(html.includes(escapeExpected(t('이 실행이 끝난 뒤 수정되었습니다. 이후 실행이 같은 경로에 썼을 수 있습니다.', 'Modified after this run finished. A later run may have written to the same path.'))));
+        assert.ok(html.includes(escapeExpected(t(
+            '열기는 기록된 경로에 지금 있는 파일을 엽니다. 이후 빌드가 같은 경로에 썼다면 이 실행이 만든 파일과 다를 수 있습니다.',
+            'Open uses the file currently at the recorded path. If a later build wrote to the same path, it may differ from the file this run produced.'
+        ))));
+        assert.ok(html.includes("script-src 'nonce-script-n'"));
+        assert.strictEqual((html.match(/<script nonce="script-n">/g) ?? []).length, 1);
+        assert.ok(html.includes("vscode.postMessage({ command: 'openArtifact'"));
+    });
+
+    test('열 수 있는 산출물이 없으면 스크립트를 넣지 않는다', () => {
+        const statuses = new Map<string, RunArtifactStatus>([['/workspace/build/app.elf', { state: 'outside-workspace', viewer: 'memoryMap' }]]);
+        const html = buildActionRunReportHtml(sampleLog(), 'n', { artifacts: statuses, scriptNonce: 'script-n' });
+        assert.ok(!/<script\b/i.test(html));
+        assert.ok(!html.includes('script-src'));
+        assert.ok(!html.includes('<button '));
+        assert.ok(html.includes(escapeExpected(t('열린 워크스페이스 폴더 밖에 있어 열 수 없습니다.', 'Cannot open: the file is outside the open workspace folders.'))));
+    });
+
+    test('열기 직전 검사는 워크스페이스 경계·존재·파일 종류·가린 경로를 확인한다', () => {
+        const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'taskhub-report-')));
+        const outside = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'taskhub-report-out-')));
+        try {
+            const elf = path.join(root, 'app.elf');
+            fs.writeFileSync(elf, 'x');
+            const finishedAt = fs.statSync(elf).mtimeMs;
+            assert.deepStrictEqual(inspectRunArtifact(elf, [root], finishedAt), { state: 'available', viewer: 'memoryMap' });
+            // 실행이 끝난 뒤 다시 쓰인 파일
+            assert.deepStrictEqual(inspectRunArtifact(elf, [root], finishedAt - 60_000),
+                { state: 'available', viewer: 'memoryMap', modifiedAfterRun: true });
+            assert.deepStrictEqual(inspectRunArtifact(path.join(root, 'gone.bin'), [root], finishedAt), { state: 'missing', viewer: 'hexViewer' });
+            fs.mkdirSync(path.join(root, 'dir.hex'));
+            assert.deepStrictEqual(inspectRunArtifact(path.join(root, 'dir.hex'), [root], finishedAt), { state: 'missing', viewer: 'hexViewer' });
+            const external = path.join(outside, 'other.elf');
+            fs.writeFileSync(external, 'x');
+            assert.deepStrictEqual(inspectRunArtifact(external, [root], finishedAt), { state: 'outside-workspace', viewer: 'memoryMap' });
+            // 워크스페이스 안의 링크가 밖을 가리키면 실제 경로 기준으로 밖이다.
+            try {
+                fs.symlinkSync(external, path.join(root, 'link.elf'));
+                assert.deepStrictEqual(inspectRunArtifact(path.join(root, 'link.elf'), [root], finishedAt),
+                    { state: 'outside-workspace', viewer: 'memoryMap' });
+            } catch (error) {
+                // Windows에서 심볼릭 링크 권한이 없으면 이 경우만 건너뛴다.
+                if ((error as NodeJS.ErrnoException).code !== 'EPERM') { throw error; }
+            }
+            assert.deepStrictEqual(inspectRunArtifact('relative/app.elf', [root], finishedAt), { state: 'outside-workspace', viewer: 'memoryMap' });
+            assert.deepStrictEqual(inspectRunArtifact('***', [root], finishedAt), { state: 'sensitive' });
+            assert.strictEqual(inspectRunArtifact(path.join(root, 'notes.txt'), [root], finishedAt), undefined);
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+            fs.rmSync(outside, { recursive: true, force: true });
+        }
     });
 
     function escapeExpected(value: string): string {

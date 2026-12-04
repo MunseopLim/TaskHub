@@ -42,7 +42,7 @@ TaskHub/
 │   ├── executionFeedback.ts           # Actions 상태와 실행 알림의 호환·독립 제어 정책
 │   ├── backgroundCompletion.ts        # 장시간 액션 완료 정책·750ms 묶음·표시 문구 순수 로직
 │   ├── runLogStore.ts                 # 구조화 실행 로그 수집·상한·원자 저장·회전
-│   ├── actionRunReport.ts             # 실행 로그 → 스크립트 없는 읽기 전용 보고서 HTML
+│   ├── actionRunReport.ts             # 실행 로그 → 읽기 전용 보고서 HTML, 산출물 열기 전 검사
 │   ├── notificationText.ts            # 외부 텍스트의 알림 링크·command URI 무력화
 │   ├── previewRun.ts                  # Preview Run (Dry-run) 리포트 생성
 │   ├── previewOpener.ts               # preview/browser 열기 명령 헬퍼
@@ -175,9 +175,9 @@ Named Input Profile의 저장·상한·stale 판정은 VS Code 비의존 모듈
 *   **변수 치환**: `${task_id.property}` 형식으로 파이프라인 간 데이터 전달
 *   **Task DAG**: `dependsOn` 및 `${taskId.x}` 자동 추론 의존성으로 그래프를 구성하며, `parallel: true` 태스크는 sync barrier에서 빠져 동시 실행 풀에 들어간다. 상세 시맨틱은 [features.md §24 병렬 실행 / Task DAG](./features.md#24-병렬-실행--task-dag) 참조.
 *   **장시간 완료 피드백**: `executeAction()`이 성공·실패·명시적 중지의 `durationMs`와 완료 시점 창 포커스를 확정하고, [executionFeedback.ts](../src/executionFeedback.ts)가 Actions 상태 표시와 실행 알림의 호환 정책을, [backgroundCompletion.ts](../src/backgroundCompletion.ts)가 임계값·대상 결과·알림 정책과 750ms 묶음을 판정합니다. 성공·중지 알림만 묶고 실패는 원인이 있는 기존 오류 알림을 개별 유지하며, 상태 표시줄은 모든 대상 결과를 요약합니다. `taskhub.executionNotifications`가 완료 피드백의 마스터 게이트이며 비밀번호 파생 실패의 민감 디버그 알림은 대체하지 않습니다.
-*   **실행 로그·보고서**: `executeAction()`이 옵션으로 `ActionRunLogCollector`를 생성하고, 파이프라인이 태스크 전이·이미 마스킹된 명령·캡처 출력·진단 개수·확정된 파일 결과를 넣습니다. [runLogStore.ts](../src/runLogStore.ts)는 VS Code에 의존하지 않고 JSON 상한, 원자 쓰기와 워크스페이스별 직렬 회전을 담당합니다. 쓰기 성공 뒤 History에는 워크스페이스 URI와 상대 경로만 연결하며, [actionRunReport.ts](../src/actionRunReport.ts)는 스크립트 없는 CSP로 액션 요약과 접힌 태스크 상세를 렌더링합니다. 저장 실패는 실행 결과와 분리합니다.
+*   **실행 로그·보고서**: `executeAction()`이 옵션으로 `ActionRunLogCollector`를 생성하고, 파이프라인이 태스크 전이·이미 마스킹된 명령·캡처 출력·진단 개수·확정된 파일 결과를 넣습니다. [runLogStore.ts](../src/runLogStore.ts)는 VS Code에 의존하지 않고 JSON 상한, 원자 쓰기와 워크스페이스별 직렬 회전을 담당합니다. 쓰기 성공 뒤 History에는 워크스페이스 URI와 상대 경로만 연결하며, [actionRunReport.ts](../src/actionRunReport.ts)는 액션 요약과 접힌 태스크 상세를 렌더링합니다. 열 수 있는 산출물(`.elf`·`.axf`·`.bin`·`.hex`)이 있을 때만 nonce 스크립트를 켜며, 웹뷰는 산출물의 목록 번호만 보내고 호스트가 경로를 찾아 워크스페이스 경계·존재 여부를 다시 검사한 뒤 Memory Map·Hex Viewer로 엽니다. 저장 실패는 실행 결과와 분리합니다. 파일 결과는 `directTaskArtifact()`·`runLogArtifactPath()` 한 곳에서 판정해 확장과 독립 실행기가 같은 경로·같은 마스킹을 씁니다. History는 신뢰한 워크스페이스의 `.taskhub/logs/`에서 출처가 `extension`이 아닌 로그를 읽어(`listActionRunHistory`, 크기·수정 시각 캐시) 저장된 항목과 합쳐 보여 주며, 이 행은 `workspaceState`에 저장하지 않습니다.
 *   **파일 감시**: debounce({ run, cancel }) 패턴으로 JSON 변경 감지
-*   **공용 실행 엔진**: [pipelineEngine.ts](../src/pipelineEngine.ts)가 확장과 CLI·MCP의 태스크 그래프 실행을 맡는다. 의존 순서·동시 실행 수·`when` 조건과 건너뛴 태스크를 참조하는 태스크의 건너뛰기·`timeoutSeconds`·`continueOnError`·태스크별 실행 로그 전이·결과 총량 한도·실패 집계가 여기에 있다. 한 태스크가 실패하면 새 태스크를 시작하지 않고 실행 중인 태스크가 끝나기를 기다린다. 호스트는 태스크 본문 실행, 실패 설명(민감 정보 가리기·종료 코드), 실행 중 태스크 중지만 구현한다 — 확장은 `executeActionPipelineForRun()`에서 VS Code 터미널·대화상자·민감 디버그를, [standalone/runner.ts](../src/standalone/runner.ts)는 자식 프로세스와 미리 받은 입력을 쓴다. [executorParity.test.ts](../src/test/executorParity.test.ts)가 같은 액션을 두 호스트로 돌려 액션 결과·태스크 상태·캡처 출력·생성 파일을 비교한다. 확장의 동작을 기준으로 삼으며, 터미널 표시와 오류 문구처럼 호스트마다 다른 부분은 비교하지 않는다.
+*   **공용 실행 엔진**: [pipelineEngine.ts](../src/pipelineEngine.ts)가 확장과 CLI·MCP의 태스크 그래프 실행을 맡는다. 의존 순서·동시 실행 수·`when` 조건과 건너뛴 태스크를 참조하는 태스크의 건너뛰기·`timeoutSeconds`·`continueOnError`·태스크별 실행 로그 전이·결과 총량 한도·실패 집계가 여기에 있다. 한 태스크가 실패하면 새 태스크를 시작하지 않고 실행 중인 태스크가 끝나기를 기다린다. 호스트는 태스크 본문 실행, 실패 설명(민감 정보 가리기·종료 코드), 실행 중 태스크 중지만 구현한다 — 확장은 `executeActionPipelineForRun()`에서 VS Code 터미널·대화상자·민감 디버그를, [standalone/runner.ts](../src/standalone/runner.ts)는 자식 프로세스와 미리 받은 입력을 쓴다. [executorParity.test.ts](../src/test/executorParity.test.ts)가 같은 액션을 두 호스트로 돌려 액션 결과·태스크 상태·캡처 출력·기록된 산출물 경로(민감 경로 마스킹 포함)·생성 파일을 비교한다. 확장의 동작을 기준으로 삼으며, 터미널 표시와 오류 문구처럼 호스트마다 다른 부분은 비교하지 않는다.
 
 ### 2.1. 동적 커맨드 등록 (`syncActionCommands`)
 
@@ -211,7 +211,7 @@ Named Input Profile의 저장·상한·stale 판정은 VS Code 비의존 모듈
 | --- | --- | --- |
 | `HistoryEntry` | [providers/historyProvider.ts](../src/providers/historyProvider.ts) | 액션과 도구 열람을 함께 저장합니다. 상태는 `running`·`success`·`failure`·`cancelled`이며, 비밀번호 입력은 `inputs`에 기록하지 않습니다. 프로필의 타입 변경 판정을 위해 새 실행은 `inputTaskTypes`도 함께 기록하며, 실행 보고서는 큰 본문 대신 선택적 `runLog` 참조만 둡니다. 레거시 항목은 선택 필드가 없을 수 있습니다. |
 | `NamedInputProfile` | [inputProfiles.ts](../src/inputProfiles.ts) | 액션 ID·이름·입력값과 저장 당시 task type 서명을 보관합니다. 현재 액션과 일치하는 값만 `presetInputs`로 전달합니다. |
-| `ActionRunLog` | [runLogStore.ts](../src/runLogStore.ts) | 액션 결과와 태스크별 상태·시간·명령·출력 가용성·진단 개수·파일 결과를 버전 1 JSON으로 저장합니다. 실행기가 마스킹 경계를 결정하고 저장소는 이미 마스킹된 값만 받습니다. TaskHub가 만든 사유는 `errorCode`로 남겨 읽는 시점에 지역화하고, 도구 원문은 `error`에 그대로 둡니다. |
+| `ActionRunLog` | [runLogStore.ts](../src/runLogStore.ts) | 실행 출처(`source`, 선택 필드 — 없거나 모르는 값은 `unknown`), 액션 결과와 태스크별 상태·시간·명령·출력 가용성·진단 개수·파일 결과를 버전 1 JSON으로 저장합니다. 실행기가 마스킹 경계를 결정하고 저장소는 이미 마스킹된 값만 받습니다. TaskHub가 만든 사유는 `errorCode`로 남겨 읽는 시점에 지역화하고, 도구 원문은 `error`에 그대로 둡니다. |
 | `LinkEntry` | [providers/linkViewProvider.ts](../src/providers/linkViewProvider.ts) | 표시용 정규화 값과 원본 `raw`를 함께 보존하여 알 수 없는 사용자 필드를 잃지 않습니다. |
 | `FavoriteEntry` | [providers/favoriteViewProvider.ts](../src/providers/favoriteViewProvider.ts) | 링크와 같은 원본 보존 규약을 따르고 워크스페이스·줄 위치 메타데이터를 가집니다. |
 | 액션·태스크 스키마 | [schema.ts](../src/schema.ts), [actions.schema.json](../schema/actions.schema.json) | TypeScript 실행 타입과 사용자 JSON 검증 스키마를 함께 갱신합니다. |
@@ -274,7 +274,7 @@ C/C++ 파일을 열었을 때 hover가 동작하려면 확장이 활성화되어
     *   키: `'taskhub.pinnedActions.v1'`
     *   값: 버전 1 고정 목록 — 액션 ID와 선택적인 프로필 ID만 보관하며 최대 100개·전체 128KiB로 제한한다.
         한 저장소 인스턴스의 변경은 직렬화하고, 손상되거나 지원하지 않는 상태는 덮어쓰지 않는다.
-*   **워크스페이스 파일**: 실행 로그 저장을 켰을 때 `.taskhub/logs/<sanitized-action-id+hash>/<timestamp>-<nonce>.log`에 `ActionRunLog` JSON을 저장합니다. 개별 8MB 상한을 넘으면 stdout/stderr를 줄이고 `truncated`를 남기며, 기간 → 개수 → 총 용량 순으로 오래된 파일을 회전합니다. 로그 루트의 `.gitignore`는 생성하되 기존 파일은 덮어쓰지 않습니다. History 보고서가 읽을 때도 상대 경로, 중간 symlink, 일반 파일 여부, 8MB 상한과 버전 1 스키마를 다시 검사합니다.
+*   **워크스페이스 파일**: 실행 로그 저장을 켰을 때 `.taskhub/logs/<sanitized-action-id+hash>/<timestamp>-<nonce>.log`에 `ActionRunLog` JSON을 저장합니다. 개별 8MB 상한을 넘으면 stdout/stderr를 줄이고 `truncated`를 남기며, 기간 → 개수 → 총 용량 순으로 오래된 파일을 회전합니다. 로그 루트의 `.gitignore`는 생성하되 기존 파일은 덮어쓰지 않습니다. History 보고서가 읽을 때도 상대 경로, 중간 symlink, 일반 파일 여부, 8MB 상한과 버전 1 스키마를 다시 검사합니다. 독립 CLI·MCP는 설정과 관계없이 같은 위치에 로그를 남깁니다.
 *   **업데이트 상태**: `globalState`에 마지막 확인 시도 시각과 건너뛴 버전을 보관합니다. `globalStorageUri` 아래 `updates/`는 여러 창의 다운로드·설치를 직렬화하는 `proper-lockfile` 잠금과 설치 완료 버전 표식 `installed.json`을 보관합니다. 표식은 원자 저장하고 4KiB 이내의 유효한 SemVer만 읽어, 재시작 전 구버전 창의 중복 설치를 막습니다.
 
 *   **새로운 기능 읽음 기록**: `globalStorageUri/whats-new/`에 빈 파일 `baseline-<x.y.z>`와

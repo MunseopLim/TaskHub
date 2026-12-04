@@ -12,6 +12,14 @@ export const RUN_LOG_DEFAULT_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 
 export type ActionRunLogOutcome = 'success' | 'failure' | 'stopped' | 'cancelled';
 /**
+ * 실행을 시작한 호스트. 0.9.11 이전 로그에는 없으며, 읽을 때 `unknown`(출처 미확인)으로 다룬다.
+ * 버전을 올리지 않는 선택 필드라 이전 판독기도 이 필드가 있는 로그를 그대로 읽는다.
+ */
+export type ActionRunLogSource = 'extension' | 'cli' | 'mcp';
+export type ActionRunLogSourceLabel = ActionRunLogSource | 'unknown';
+/** 민감한 실행 문맥에서 만든 파일의 경로 대신 기록하는 값. 확장과 독립 실행기가 같은 값을 쓴다. */
+export const RUN_LOG_HIDDEN_ARTIFACT = '***';
+/**
  * TaskHub가 스스로 만든 실패 사유는 **문장이 아니라 코드로** 남긴다.
  *
  * 로그는 영속 파일이라 쓴 세션과 읽는 세션의 UI 언어가 다를 수 있다. 문장을
@@ -78,6 +86,8 @@ export interface TaskRunLogRecord {
 
 export interface ActionRunLog {
     version: 1;
+    /** 없으면 출처 미확인. {@link runLogSource}로 읽는다. */
+    source?: ActionRunLogSource;
     actionId: string;
     actionTitle: string;
     startedAt: number;
@@ -93,6 +103,33 @@ export interface ActionRunLog {
 export interface ActionRunLogTaskSpec {
     id: string;
     type: string;
+}
+
+/**
+ * TaskHub가 결과 경로를 직접 확정한 파일만 실행 로그의 산출물로 남긴다. 임의 도구의 stdout을 해석해
+ * 산출물을 추측하지 않으며, `unzip`은 개별 파일이 아니라 디렉터리를 만들므로 제외한다.
+ * 확장과 독립 실행기가 같은 규칙을 쓰도록 이 함수 하나로 판정한다.
+ */
+export function directTaskArtifact(taskType: string, result: unknown): string | undefined {
+    if (typeof result !== 'object' || result === null) { return undefined; }
+    const value = taskType === 'writeFile' || taskType === 'appendFile'
+        ? (result as { path?: unknown }).path
+        : taskType === 'zip'
+            ? (result as { archivePath?: unknown }).archivePath
+            : undefined;
+    return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+/** 민감한 실행 문맥에서 만든 파일은 경로도 비밀을 담을 수 있으므로 통째로 가린다. */
+export function runLogArtifactPath(filePath: string, sensitive: boolean): string {
+    return sensitive ? RUN_LOG_HIDDEN_ARTIFACT : filePath;
+}
+
+const RUN_LOG_SOURCES = new Set<ActionRunLogSource>(['extension', 'cli', 'mcp']);
+
+/** 출처 필드가 없거나 이 버전이 모르는 값이면 `unknown`이다. */
+export function runLogSource(log: { source?: unknown }): ActionRunLogSourceLabel {
+    return RUN_LOG_SOURCES.has(log.source as ActionRunLogSource) ? log.source as ActionRunLogSource : 'unknown';
 }
 
 export function appendBoundedRunCommand(
@@ -132,7 +169,8 @@ export class ActionRunLogCollector {
         private readonly actionId: string,
         private readonly actionTitle: string,
         private readonly startedAt: number,
-        tasks: readonly ActionRunLogTaskSpec[]
+        tasks: readonly ActionRunLogTaskSpec[],
+        private readonly source?: ActionRunLogSource
     ) {
         this.records = tasks.map((task, index) => ({
             taskId: task.id,
@@ -234,6 +272,7 @@ export class ActionRunLogCollector {
         }
         return {
             version: 1,
+            ...(this.source ? { source: this.source } : {}),
             actionId: this.actionId,
             actionTitle: this.actionTitle,
             startedAt: this.startedAt,
@@ -340,8 +379,13 @@ export function parseActionRunLog(value: unknown): ActionRunLog {
         || (value.errorCode !== undefined && !ACTION_ERROR_CODES.has(value.errorCode as ActionRunLogErrorCode))
         || (value.truncated !== undefined && typeof value.truncated !== 'boolean')
         || !Array.isArray(value.tasks)
+        || !isOptionalString(value.source)
     ) {
         throw new RunLogReadError('invalid', 'Action run log metadata is invalid.');
+    }
+    // 다음 버전이 새 출처를 더해도 로그 전체를 버리지 않는다. 모르는 값은 출처 미확인으로 읽는다.
+    if (value.source !== undefined && runLogSource(value) === 'unknown') {
+        delete value.source;
     }
 
     for (const task of value.tasks) {
@@ -681,7 +725,25 @@ async function collectLogFiles(logsRoot: string, onUnreadableDirectory?: () => v
     return files;
 }
 
-export async function listActionRunHistory(root: string) {
+export interface ActionRunHistorySummary {
+    runId: string;
+    actionId: string;
+    actionTitle: string;
+    startedAt: number;
+    finishedAt: number;
+    outcome: ActionRunLogOutcome;
+    /** 출처 필드가 없는 이전 로그는 `unknown`이다. */
+    source: ActionRunLogSourceLabel;
+}
+
+/**
+ * 같은 로그 파일을 다시 읽지 않도록 크기·수정 시각이 같은 파일의 요약을 보관한다. VS Code History는
+ * 갱신될 때마다 목록을 다시 만들므로, 최대 8 MiB인 로그를 매번 파싱하지 않게 한다.
+ * `null`은 읽을 수 없거나 형식이 맞지 않아 건너뛴 파일이다.
+ */
+export type RunLogSummaryCache = Map<string, { size: number; mtimeMs: number; summary: ActionRunHistorySummary | null }>;
+
+export async function listActionRunHistory(root: string, cache?: RunLogSummaryCache) {
     const logsRoot = path.join(root, RUN_LOG_DIRECTORY);
     let files: StoredLogFile[];
     // A log or action folder left by another account (e.g. a `sudo` run) must not hide the readable ones.
@@ -699,15 +761,28 @@ export async function listActionRunHistory(root: string) {
         }
         files = await collectLogFiles(logsRoot, () => { skippedLogs++; });
     } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return { runs: [] }; }
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            cache?.clear();
+            return { runs: [] as ActionRunHistorySummary[] };
+        }
         throw error;
     }
-    const runs = [];
+    const runs: ActionRunHistorySummary[] = [];
+    const seen = new Set<string>();
     for (const file of files) {
         const runId = path.relative(root, file.path).split(path.sep).join('/');
+        seen.add(runId);
+        const cached = cache?.get(runId);
+        if (cached && cached.size === file.size && cached.mtimeMs === file.mtimeMs) {
+            if (cached.summary) { runs.push(cached.summary); } else { skippedLogs++; }
+            continue;
+        }
+        let summary: ActionRunHistorySummary | null = null;
         try {
-            const { actionId, actionTitle, startedAt, finishedAt, outcome } = await readActionRunLog(root, runId);
-            runs.push({ runId, actionId, actionTitle, startedAt, finishedAt, outcome });
+            const log = await readActionRunLog(root, runId);
+            const { actionId, actionTitle, startedAt, finishedAt, outcome } = log;
+            summary = { runId, actionId, actionTitle, startedAt, finishedAt, outcome, source: runLogSource(log) };
+            runs.push(summary);
         } catch (error) {
             if (!(error instanceof RunLogReadError)) {
                 if (!isPermissionDenied(error)) { throw error; }
@@ -718,6 +793,12 @@ export async function listActionRunHistory(root: string) {
             if (error.code === 'missing') { continue; }
             if (error.code !== 'invalid' && error.code !== 'too-large') { throw error; }
             skippedLogs++;
+        }
+        cache?.set(runId, { size: file.size, mtimeMs: file.mtimeMs, summary });
+    }
+    if (cache) {
+        for (const key of cache.keys()) {
+            if (!seen.has(key)) { cache.delete(key); }
         }
     }
     runs.sort((a, b) => b.startedAt - a.startedAt || a.runId.localeCompare(b.runId));
