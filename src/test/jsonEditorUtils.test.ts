@@ -1,16 +1,468 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as os from 'os';
 import * as vm from 'vm';
+import * as vscode from 'vscode';
 import { buildSheetMap, getRowsByPath, SheetEntry, parseValue, coerceEditedCellValue, coerceEditedArrayItems, shouldOfferRecovery, shouldSuppressJsonEditorSelfWrite, RecoveryEntry, makeRecoveryStore, MinimalWorkspaceState, buildDraftSnapshot, DraftSnapshotInput, decideSaveResult, SaveResultInput, effectiveBaseline, resolveActiveDraftState, ActiveCellEdit } from '../jsonEditorUtils';
 import {
     wrapIfArray, unwrapIfRootArray, ROOT_ARRAY_KEY, getWebviewContent,
     isSupportedJsonRoot, unsupportedJsonRootMessage,
+    jsonPanelRegistry, openJsonEditorFile, openJsonEditorFromUri, RECOVERY_STATE_KEY,
 } from '../jsonEditor';
 import { assertSupportedJsonNumbers, parseJsonEditorText, serializeJsonEditorText, UnsupportedJsonNumberError } from '../jsonEditorUtils';
 
 function readSourceForRegex(filePath: string): string {
     return fs.readFileSync(filePath, 'utf-8').replace(/\r\n/g, '\n');
+}
+
+// ── 배포되는 webview 스크립트를 통째로 부팅하는 하네스 ─────────────────────
+//
+// 예전에는 `src/jsonEditor.ts` 의 **소스 문자열**을 정규식으로 뜯어 "이 글자가
+// 있는가" 를 봤다. 그 방식은 로직이 틀려도 통과하고, 주석·들여쓰기만 바뀌어도
+// 깨진다. 여기서는 `getWebviewContent()` 가 만든 HTML 의 인라인 스크립트를
+// **그대로** 실행한다 — 쓰는 전역은 `document` · `window` · `setTimeout` ·
+// `acquireVsCodeApi` · 로직 번들뿐이라 작은 가짜 DOM 으로 충분하다.
+//
+// 표 DOM 은 실제 `renderTable()` 이 `innerHTML` 을 바꿀 때마다 **현재 데이터에서
+// 새로 만든다** (예전 요소는 `isConnected = false` 가 된다). 셀 종류는
+// `renderCellEdit` 의 규칙을 따른다. 테스트는 클릭·키 입력·메시지로만 스크립트를
+// 움직이고, 상태는 스크립트 끝에 끼운 읽기 전용 probe 로 읽는다.
+
+type FakeListener = (event: any) => unknown;
+
+class FakeElement {
+    readonly listeners = new Map<string, FakeListener[]>();
+    readonly classes = new Set<string>();
+    readonly attrs = new Map<string, string>();
+    readonly children: FakeElement[] = [];
+    readonly style: Record<string, string> = {};
+    dataset: Record<string, string> = {};
+    value = '';
+    textContent = '';
+    disabled = false;
+    hidden = false;
+    tabIndex = -1;
+    className = '';
+    id = '';
+    isConnected = true;
+    onclick: (() => void) | null = null;
+    /** 이 요소 안에서 `querySelector(All)` 이 돌려줄 것. */
+    within: Record<string, FakeElement[]> = {};
+    /** `closest(selector)` 가 돌려줄 조상. */
+    ancestors: Record<string, () => FakeElement | null> = {};
+    private markup = '';
+    readonly classList = {
+        add: (...names: string[]) => { names.forEach(name => this.classes.add(name)); },
+        remove: (...names: string[]) => { names.forEach(name => this.classes.delete(name)); },
+        contains: (name: string) => this.classes.has(name),
+        toggle: (name: string, force?: boolean) => {
+            const on = force ?? !this.classes.has(name);
+            if (on) { this.classes.add(name); } else { this.classes.delete(name); }
+            return on;
+        },
+    };
+    constructor(private readonly dom: FakeDom, readonly tagName: string) {}
+    get innerHTML(): string { return this.markup; }
+    set innerHTML(value: string) {
+        this.markup = value;
+        this.children.length = 0;
+        this.dom.rendered(this);
+    }
+    addEventListener(type: string, fn: FakeListener): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+    }
+    removeEventListener(): void { /* 스크립트가 해제하지 않는다 */ }
+    /** 이 요소에 이벤트를 보낸다. 핸들러가 기본 동작을 막았는지 돌려준다. */
+    fire(type: string, init: Record<string, unknown> = {}): boolean {
+        let prevented = false;
+        const event = {
+            target: this,
+            preventDefault: () => { prevented = true; },
+            stopPropagation: () => { /* 버블링을 흉내 내지 않는다 */ },
+            ...init,
+        };
+        for (const fn of [...(this.listeners.get(type) ?? [])]) { fn(event); }
+        return prevented;
+    }
+    click(): void {
+        if (this.onclick) { this.onclick(); }
+        this.fire('click');
+    }
+    focus(): void { this.dom.activeElement = this; }
+    blur(): void { /* 포커스 이동은 테스트가 activeElement 로 정한다 */ }
+    select(): void { /* 선택 영역은 보지 않는다 */ }
+    setAttribute(name: string, value: string): void { this.attrs.set(name, String(value)); }
+    getAttribute(name: string): string | null { return this.attrs.get(name) ?? null; }
+    removeAttribute(name: string): void { this.attrs.delete(name); }
+    appendChild(child: FakeElement): FakeElement { this.children.push(child); return child; }
+    querySelector(selector: string): FakeElement | null { return this.querySelectorAll(selector)[0] ?? null; }
+    querySelectorAll(selector: string): FakeElement[] {
+        const found = this.within[selector];
+        if (!found) {
+            this.dom.unknownSelectors.add(selector);
+            return [];
+        }
+        return found;
+    }
+    closest(selector: string): FakeElement | null { return this.ancestors[selector]?.() ?? null; }
+    contains(other: unknown): boolean {
+        return other === this || (other instanceof FakeElement && other.ancestors.td?.() === this);
+    }
+    matches(): boolean { return false; }
+    getBoundingClientRect(): { top: number; height: number } { return { top: 0, height: 20 }; }
+    getClientRects(): unknown[] { return []; }
+}
+
+interface FakeCell {
+    row: number;
+    col: string;
+    kind: 'input' | 'textarea' | 'json' | 'array';
+    td: FakeElement;
+    view: FakeElement;
+    /** 편집 컨트롤. 배열 셀은 항목 input 들. */
+    editors: FakeElement[];
+    convert: Record<string, FakeElement>;
+    removeButtons: FakeElement[];
+    addButton?: FakeElement;
+}
+
+interface FakeTable {
+    cells: FakeCell[];
+    deleteButtons: FakeElement[];
+    dragRows: FakeElement[];
+    all: FakeElement[];
+}
+
+const EMPTY_TABLE: FakeTable = { cells: [], deleteButtons: [], dragRows: [], all: [] };
+
+class FakeDom {
+    activeElement: FakeElement | null;
+    readonly body: FakeElement;
+    readonly unknownSelectors = new Set<string>();
+    readonly documentListeners = new Map<string, FakeListener[]>();
+    private readonly byId = new Map<string, FakeElement>();
+    table: FakeTable = EMPTY_TABLE;
+    /** `renderTable()` 이 표를 다시 그린 횟수. */
+    renders = 0;
+    /** 현재 활성 시트의 행 배열을 읽는다. 부팅 뒤 probe 가 채운다. */
+    activeRows: () => unknown = () => undefined;
+
+    constructor() {
+        this.body = new FakeElement(this, 'body');
+        this.activeElement = this.body;
+    }
+
+    getElementById(id: string): FakeElement {
+        let element = this.byId.get(id);
+        if (!element) {
+            element = new FakeElement(this, 'div');
+            element.id = id;
+            this.byId.set(id, element);
+        }
+        return element;
+    }
+
+    createElement(tag: string): FakeElement { return new FakeElement(this, tag); }
+
+    addEventListener(type: string, fn: FakeListener): void {
+        const list = this.documentListeners.get(type) ?? [];
+        list.push(fn);
+        this.documentListeners.set(type, list);
+    }
+
+    /** document 에 이벤트를 보낸다. 기본 동작을 막았는지 돌려준다. */
+    fire(type: string, init: Record<string, unknown> = {}): boolean {
+        let prevented = false;
+        const event = {
+            target: this.activeElement,
+            preventDefault: () => { prevented = true; },
+            stopPropagation: () => { /* 버블링을 흉내 내지 않는다 */ },
+            ...init,
+        };
+        for (const fn of [...(this.documentListeners.get(type) ?? [])]) { fn(event); }
+        return prevented;
+    }
+
+    rendered(element: FakeElement): void {
+        if (element.id !== 'tableWrapper') { return; }
+        for (const old of this.table.all) { old.isConnected = false; }
+        this.table = buildFakeTable(this, this.activeRows());
+        this.renders++;
+    }
+
+    querySelector(selector: string): FakeElement | null { return this.querySelectorAll(selector)[0] ?? null; }
+
+    querySelectorAll(selector: string): FakeElement[] {
+        const t = this.table;
+        const editorsOf = (kinds: FakeCell['kind'][]) => t.cells.filter(c => kinds.includes(c.kind)).flatMap(c => c.editors);
+        const removes = t.cells.flatMap(c => c.removeButtons);
+        const adds = t.cells.flatMap(c => (c.addButton ? [c.addButton] : []));
+        const byRow = /^td\[data-row="(\d+)"\]$/.exec(selector);
+        if (byRow) { return t.cells.filter(c => c.row === Number(byRow[1])).map(c => c.td); }
+        switch (selector) {
+            case 'td[data-row]':
+            case 'td[data-col]':
+                return t.cells.map(c => c.td);
+            case 'td.editing':
+                return t.cells.map(c => c.td).filter(td => td.classes.has('editing'));
+            case '.cell-edit input[type="text"]:not([data-arr-idx])':
+                return editorsOf(['input']);
+            case '.cell-edit textarea':
+                return editorsOf(['textarea', 'json']);
+            case '.cell-edit input[data-arr-idx]':
+                return editorsOf(['array']);
+            case '.cell-edit input, .cell-edit textarea':
+                return editorsOf(['input', 'textarea', 'json', 'array']);
+            case '.cell-edit [data-remove-arr], .cell-edit [data-add-arr]':
+                return [...removes, ...adds];
+            case '.cell-edit input[data-arr-idx], .cell-edit [data-remove-arr], .cell-edit [data-add-arr]':
+                return [...editorsOf(['array']), ...removes, ...adds];
+            case '[data-remove-arr]':
+                return removes;
+            case '[data-add-arr]':
+                return adds;
+            case '[data-convert]':
+                return t.cells.flatMap(c => Object.values(c.convert));
+            case '[data-delete-row]':
+                return t.deleteButtons;
+            case 'tr[data-drag-row]':
+                return t.dragRows;
+            case 'button[data-move-row]':
+            case '#tableWrapper tbody tr':
+            case '.drag-over-top, .drag-over-bottom':
+                return [];
+            default:
+                this.unknownSelectors.add(selector);
+                return [];
+        }
+    }
+}
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** 실제 `renderTable` / `renderCellEdit` 이 만드는 것과 같은 종류의 컨트롤을 만든다. */
+function buildFakeTable(dom: FakeDom, rows: unknown): FakeTable {
+    if (!Array.isArray(rows)) { return EMPTY_TABLE; }
+    const columns: string[] = [];
+    for (const row of rows) {
+        if (!isPlainJsonObject(row)) { continue; }
+        for (const key of Object.keys(row)) {
+            if (!columns.includes(key)) { columns.push(key); }
+        }
+    }
+    const table: FakeTable = { cells: [], deleteButtons: [], dragRows: [], all: [] };
+    const make = (tag: string) => {
+        const element = new FakeElement(dom, tag);
+        table.all.push(element);
+        return element;
+    };
+    rows.forEach((row, rowIdx) => {
+        const tr = make('tr');
+        tr.dataset = { dragRow: String(rowIdx) };
+        table.dragRows.push(tr);
+        const del = make('button');
+        del.dataset = { deleteRow: String(rowIdx) };
+        table.deleteButtons.push(del);
+        if (!isPlainJsonObject(row)) { return; }
+        for (const col of columns) {
+            const val = Object.hasOwn(row, col) ? row[col] : undefined;
+            const multiline = typeof val === 'string' && /[\r\n]/.test(val);
+            let kind: FakeCell['kind'];
+            if (isPlainJsonObject(val) || (typeof val === 'string' && val.includes('\r'))) {
+                kind = 'json';
+            } else if (Array.isArray(val)) {
+                const primitives = val.every(item => !isPlainJsonObject(item) && !Array.isArray(item));
+                kind = primitives && !val.some(item => typeof item === 'string' && /[\r\n]/.test(item)) ? 'array' : 'json';
+            } else {
+                kind = multiline ? 'textarea' : 'input';
+            }
+            const td = make('td');
+            td.dataset = { row: String(rowIdx), col };
+            const view = make('div');
+            view.classes.add('cell-view');
+            const editors: FakeElement[] = [];
+            const removeButtons: FakeElement[] = [];
+            let addButton: FakeElement | undefined;
+            if (kind === 'array') {
+                (val as unknown[]).forEach((_, i) => {
+                    const input = make('input');
+                    input.dataset = { arrIdx: String(i) };
+                    editors.push(input);
+                    const remove = make('button');
+                    remove.dataset = { removeArr: String(i) };
+                    removeButtons.push(remove);
+                });
+                addButton = make('button');
+                addButton.dataset = { addArr: 'true' };
+            } else {
+                const editor = make(kind === 'input' ? 'input' : 'textarea');
+                if (kind === 'json') { editor.classes.add('json-edit'); }
+                editors.push(editor);
+            }
+            const convert: Record<string, FakeElement> = {};
+            for (const mode of ['split', 'retype', 'join']) {
+                const button = make('button');
+                button.dataset = { convert: mode };
+                button.classes.add('convert-btn');
+                convert[mode] = button;
+            }
+            const inTd = () => td;
+            const editingTd = () => (td.classes.has('editing') ? td : null);
+            for (const element of [td, view, ...editors, ...removeButtons, ...(addButton ? [addButton] : []), ...Object.values(convert)]) {
+                element.ancestors = { 'td': inTd, 'td[data-row]': inTd, 'td.editing': editingTd };
+            }
+            const textareas = kind === 'textarea' || kind === 'json' ? editors : [];
+            td.within = {
+                '.cell-view': [view],
+                '.cell-edit input, .cell-edit textarea': editors,
+                '.cell-edit input[data-arr-idx]': kind === 'array' ? editors : [],
+                '.cell-edit textarea.json-edit': kind === 'json' ? editors : [],
+                '.cell-edit textarea': textareas,
+                '.cell-edit input': kind === 'input' || kind === 'array' ? editors : [],
+                '.convert-btn': Object.values(convert),
+                '[data-add-arr]': addButton ? [addButton] : [],
+                '.cell-edit [data-remove-arr]': removeButtons,
+            };
+            table.cells.push({ row: rowIdx, col, kind, td, view, editors, convert, removeButtons, addButton });
+        }
+    });
+    return table;
+}
+
+/** 배포되는 로직 번들 (`dist/jsonEditorWebview.js`). 같은 realm 에서 한 번만 읽는다. */
+let cachedWebviewLogic: unknown;
+function webviewLogicBundle(): unknown {
+    if (cachedWebviewLogic === undefined) {
+        const bundlePath = path.resolve(__dirname, '..', '..', 'dist', 'jsonEditorWebview.js');
+        assert.ok(fs.existsSync(bundlePath), `번들이 없다: ${bundlePath} (node esbuild.js 를 먼저 돌린다)`);
+        cachedWebviewLogic = new Function(`${fs.readFileSync(bundlePath, 'utf-8')}\n;return TaskHubJsonEditorLogic;`)();
+        assert.ok(cachedWebviewLogic, '번들이 TaskHubJsonEditorLogic 을 내보내지 않았다');
+    }
+    return cachedWebviewLogic;
+}
+
+const HARNESS_WEBVIEW = { cspSource: 'https://test.invalid' } as unknown as vscode.Webview;
+const HARNESS_SESSION = 7;
+const HARNESS_LOGIC_URI = 'https://test.invalid/jsonEditorWebview.js';
+
+interface WebviewProbeState {
+    data: any;
+    modified: boolean;
+    lastSavedSnapshot: string | null;
+    pending: [number, string][];
+    lastRecoverableDraft: unknown;
+    activeIdx: number;
+    editRevision: number;
+}
+
+/** `getWebviewContent()` 가 만든 HTML 을 그대로 부팅한다. */
+function bootJsonEditorWebview(html: string) {
+    const inline = html.match(/<script nonce="[^"]+">\n([\s\S]*?)<\/script>/);
+    assert.ok(inline, '인라인 script 본문을 찾지 못했다');
+    const anchor = '    // Initial render & baseline history';
+    assert.ok(inline![1].includes(anchor), 'probe 를 끼울 부팅 지점을 찾지 못했다');
+    // 읽기 전용 probe. 스크립트의 지역 상태를 테스트가 볼 수 있게 할 뿐 아무것도
+    // 바꾸지 않는다. 부팅 렌더 **앞**에 두어 첫 renderTable 부터 표를 만들 수 있다.
+    const probeCall = '    __probe({\n'
+        + '        rows: () => getActiveRows(),\n'
+        + '        state: () => ({ data: data, modified: modified, lastSavedSnapshot: lastSavedSnapshot,'
+        + ' pending: Array.from(pendingSaveSnapshots.entries()), lastRecoverableDraft: lastRecoverableDraft,'
+        + ' activeIdx: activeIdx, editRevision: editRevision }),\n'
+        + '    });\n';
+    const script = inline![1].replace(anchor, probeCall + anchor);
+    const sessionMatch = html.match(/const SESSION_ID = (\d+);/);
+    assert.ok(sessionMatch, 'SESSION_ID 를 찾지 못했다');
+    const session = Number(sessionMatch![1]);
+
+    const dom = new FakeDom();
+    const posted: any[] = [];
+    const timers: (() => void)[] = [];
+    const windowListeners = new Map<string, FakeListener[]>();
+    const fakeWindow = {
+        onerror: null as unknown,
+        addEventListener(type: string, fn: FakeListener) {
+            const list = windowListeners.get(type) ?? [];
+            list.push(fn);
+            windowListeners.set(type, list);
+        },
+    };
+    const vscodeApi = {
+        postMessage: (message: unknown) => { posted.push(structuredClone(message)); },
+        getState: () => undefined,
+        setState: () => { /* 쓰지 않는다 */ },
+    };
+    let probe: { rows: () => unknown; state: () => WebviewProbeState } | undefined;
+    new Function('window', 'document', 'acquireVsCodeApi', 'TaskHubJsonEditorLogic', 'setTimeout', '__probe', script)(
+        fakeWindow, dom, () => vscodeApi, webviewLogicBundle(),
+        (fn: () => void) => { timers.push(fn); return timers.length; },
+        (p: typeof probe) => {
+            probe = p;
+            dom.activeRows = () => p!.rows();
+        },
+    );
+    assert.ok(probe, 'probe 가 실행되지 않았다');
+
+    const cell = (row: number, col: string): FakeCell => {
+        const found = dom.table.cells.find(c => c.row === row && c.col === col);
+        assert.ok(found, `표에 ${row}행 ${col} 셀이 없다`);
+        return found!;
+    };
+    const harness = {
+        dom,
+        posted,
+        session,
+        state: (): WebviewProbeState => {
+            const s = probe!.state();
+            return { ...s, data: JSON.parse(JSON.stringify(s.data)) };
+        },
+        /** 호스트가 보내는 메시지. 세션은 이 webview 의 것을 붙인다(덮어쓸 수 있다). */
+        send(message: Record<string, unknown>) {
+            for (const fn of windowListeners.get('message') ?? []) { fn({ data: { session, ...message } }); }
+        },
+        commands: (command: string) => posted.filter(m => m.command === command),
+        /** webview 가 host 에 알린 dirty 전이들. */
+        modifiedValues: () => posted.filter(m => m.command === 'modified').map(m => m.value as boolean),
+        clearPosted() { posted.length = 0; },
+        cell,
+        /** 실제 클릭 경로(beginEdit)로 셀을 연다. 열린 셀의 첫 편집 컨트롤을 돌려준다. */
+        open(row: number, col: string): FakeElement {
+            cell(row, col).view.fire('click');
+            const opened = cell(row, col);
+            assert.ok(opened.td.classes.has('editing'), `${row}행 ${col} 셀이 편집 상태가 되지 않았다`);
+            return opened.editors[0];
+        },
+        /** 키 입력 한 번 — document 캡처 리스너와 그 컨트롤의 input 리스너가 차례로 받는다. */
+        type(editor: FakeElement, value: string) {
+            editor.value = value;
+            dom.fire('input', { target: editor });
+            editor.fire('input');
+        },
+        /** 셀을 열고 값을 바꾼 뒤 Enter(textarea 는 Ctrl+Enter) 로 확정한다. */
+        edit(row: number, col: string, value: string) {
+            const editor = harness.open(row, col);
+            harness.type(editor, value);
+            const kind = cell(row, col).kind;
+            editor.fire('keydown', kind === 'input' || kind === 'array' ? { key: 'Enter' } : { key: 'Enter', ctrlKey: true });
+        },
+        click(id: string) { dom.getElementById(id).click(); },
+        /** document 수준 단축키. 기본 동작을 막았는지 돌려준다. */
+        shortcut(key: string, init: Record<string, unknown> = {}) { return dom.fire('keydown', { key, ctrlKey: true, ...init }); },
+        flushTimers() { while (timers.length > 0) { timers.shift()!(); } },
+        pendingTimers: () => timers.length,
+    };
+    return harness;
+}
+
+function bootWebviewWith(data: Record<string, unknown>, options: { saved?: Record<string, unknown>; baselineUnknown?: boolean } = {}) {
+    return bootJsonEditorWebview(getWebviewContent(
+        data, options.saved, '/tmp/harness.json', HARNESS_WEBVIEW, options.baselineUnknown ?? false,
+        HARNESS_SESSION, HARNESS_LOGIC_URI
+    ));
 }
 
 suite('JsonEditorUtils Test Suite', () => {
@@ -1235,333 +1687,76 @@ suite('JsonEditorUtils Test Suite', () => {
     });
 
     /**
-     * The TaskHub JSON Editor webview ships its JS as a string template inside
-     * `getWebviewContent()` in src/jsonEditor.ts. The host-side tests above
-     * only exercise the mirror copy in src/jsonEditorUtils.ts, so a silent
-     * drift between the two would pass CI while breaking the real editor.
+     * webview 스크립트는 `getWebviewContent()` 안의 템플릿 리터럴로 배포되고,
+     * 순수 로직은 `dist/jsonEditorWebview.js` 번들로 따로 실린다.
      *
-     * These smoke tests pin two things:
-     *   1. The mirror's documentation keeps listing every webview function
-     *      it claims to mirror (someone removing a reference should fail
-     *      the test instead of losing it silently).
-     *   2. 번들로 옮긴 것(현재 `parseValue`)은 **배포되는 산출물을 실제로
-     *      실행해** 인라인 스크립트가 꺼내는 이름이 거기 있는지 확인한다.
-     *      소스 정규식으로는 잡히지 않는 실패다.
+     * 여기서 보는 것은 **배달되는 산출물**이다 — 번들을 실제로 실행해 인라인
+     * 스크립트가 꺼내는 이름이 거기 있는지, 생성된 HTML 이 문법적으로 성립하고
+     * 올바른 순서·nonce 로 번들을 싣는지. 소스 문자열이 아니라
+     * `getWebviewContent()` 의 결과를 본다.
      */
-    suite('webview ↔ jsonEditorUtils mirror synchronization', () => {
-        // src/ is the rootDir; compiled tests live in out/test/ so the source
-        // tree is reached via ../../src/ from this file at runtime.
-        const srcDir = path.resolve(__dirname, '..', '..', 'src');
-        const editorSource = readSourceForRegex(path.join(srcDir, 'jsonEditor.ts'));
-        const mirrorSource = readSourceForRegex(path.join(srcDir, 'jsonEditorUtils.ts'));
-        const fakeWebview = { cspSource: 'https://test.invalid' } as unknown as import('vscode').Webview;
+    suite('webview ↔ 로직 번들 배달', () => {
+        const html = getWebviewContent(
+            { rows: [{ a: 1 }] }, undefined, '/tmp/t.json', HARNESS_WEBVIEW, false, HARNESS_SESSION, HARNESS_LOGIC_URI
+        );
+        const inlineScript = (): string => {
+            // src 를 가진 번들 태그는 본문이 없으므로 이 정규식에 걸리지 않는다.
+            const inline = html.match(/<script nonce="[^"]+">\n([\s\S]*?)<\/script>/);
+            assert.ok(inline, '인라인 script 본문을 찾지 못했다');
+            assert.ok(inline![1].includes('TaskHubJsonEditorLogic'), '엉뚱한 script 를 잡았다');
+            return inline![1];
+        };
+        const destructuredNames = (): string[] => {
+            const destructured = inlineScript().match(/const \{([^}]+)\} = TaskHubJsonEditorLogic;/);
+            assert.ok(destructured, '인라인 스크립트가 번들에서 무엇을 꺼내는지 찾지 못했다');
+            const names = destructured![1].split(',').map(s => s.trim()).filter(Boolean);
+            assert.ok(names.length > 0, '구조분해 목록이 비어 있다');
+            return names;
+        };
 
-        // `parseValue` 는 이 목록에 없다 — 더 이상 미러가 아니라 webview 가
-        // 번들로 직접 부르는 **한 벌**이기 때문이다. 나머지가 여기서 빠지는
-        // 날은 그것도 이관이 끝났다는 뜻이어야 한다.
-        test('mirror header references every synchronization target by name', () => {
-            // **머리말만** 본다. 파일 전체를 보면 export 이름이나 다른 jsdoc 문구에
-            // 걸려 거의 모든 이름이 그냥 통과한다 — 동기화 목록을 통째로 지워도
-            // 초록이었다.
+        /**
+         * **머리말만** 본다. 이것만은 소스 파일을 읽는다 — 검사 대상이 실행되는
+         * 코드가 아니라 `jsonEditorUtils.ts` 머리말 **문서**이기 때문이다. 파일
+         * 전체를 보면 export 이름이나 다른 jsdoc 문구에 걸려 거의 모든 이름이 그냥
+         * 통과한다 — 동기화 목록을 통째로 지워도 초록이었다.
+         */
+        test('jsonEditorUtils 머리말이 webview 의 DOM 어댑터를 이름으로 밝힌다', () => {
+            const mirrorSource = readSourceForRegex(path.resolve(__dirname, '..', '..', 'src', 'jsonEditorUtils.ts'));
             const header = mirrorSource.slice(0, mirrorSource.indexOf('export'));
             assert.ok(header.length > 0, '머리말을 찾지 못했다');
             for (const name of ['commitCell', 'sendDraftSnapshot', 'syncEditingArrayCellToData', 'buildDraftSnapshot', 'readActiveCellEdit', 'activeDraftState']) {
-                assert.ok(
-                    header.includes(name),
-                    `mirror header must mention "${name}" so drift is visible`
-                );
+                assert.ok(header.includes(name), `mirror header must mention "${name}" so drift is visible`);
             }
         });
 
-        test('배열 항목을 수집하는 세 자리가 모두 타입 보존을 거친다', () => {
-            // commitCell / syncEditingArrayCellToData / buildDraftSnapshot 이
-            // 각각 input.value 를 모은다. 한 곳만 놓쳐도 배열이 문자열로 굳는
-            // 경로가 되살아나므로, "raw 를 그대로 push 하는" 형태가 남아 있으면
-            // 실패시킨다.
-            assert.ok(
-                /const \{[^}]*\bcoerceEditedArrayItems\b[^}]*\} = TaskHubJsonEditorLogic;/.test(editorSource),
-                'webview 는 coerceEditedArrayItems 를 번들에서 꺼내 써야 한다'
-            );
-            // 인라인에 남은 호출 2 곳(commitCell · syncEditingArrayCellToData).
-            // buildDraftSnapshot 도 같은 규칙을 쓰지만 그쪽은 번들로 갔고,
-            // 단위테스트가 직접 덮는다. 느슨하게 두면 **둘 중 하나가 raw 수집으로
-            // 되돌아가도 통과한다** — 그게 이 가드가 막으려던 회귀라 정확히 센다.
-            const collectSites = editorSource.match(/coerceEditedArrayItems\(/g) || [];
-            assert.strictEqual(
-                collectSites.length, 2,
-                `배열 수집 지점이 타입 보존을 거치지 않는다 (호출 ${collectSites.length}회, 2 기대)`
-            );
-            assert.ok(
-                !/newArr\.push\(input\.value\)/.test(editorSource),
-                'input.value 를 배열에 그대로 push 하는 경로가 남아 있다'
-            );
-            // buildDraftSnapshot 의 같은 규칙은 번들로 갔다 — 'array draft
-            // preserves item types' 등이 실행으로 덮으므로 여기서 볼 것이 없다.
-        });
-
-        /**
-         * 저장 응답 경합 회귀 가드.
-         *
-         * `saveResult` 가 **응답 시점의** data 를 saved baseline 으로 잡으면,
-         * host 가 파일을 쓰고 recovery 를 비우는 사이의 편집이 "저장됨"으로
-         * 표시된다 (디스크=A, 화면=B, dirty=false → 닫으면 B 소실). baseline 은
-         * save 를 보낸 시점의 스냅샷이어야 하고, 그것을 seq 로 짝지어 둔다.
-         */
-        test('webview 는 저장 요청 스냅샷을 seq 로 기억했다가 baseline 으로 쓴다', () => {
-            assert.ok(
-                /vscode\.postMessage\(\{\s*command:\s*'save',\s*data:\s*data,\s*seq:\s*seq\s*\}\)/.test(editorSource),
-                'save 메시지에 seq 가 실려야 host 가 되돌려 줄 수 있다'
-            );
-            assert.ok(
-                /pendingSaveSnapshots\.set\(seq,\s*snapshotData\(\)\)/.test(editorSource),
-                '보낸 시점의 스냅샷을 seq 로 기억해야 한다'
-            );
-            assert.ok(
-                /decideSaveResult\(\{[\s\S]{0,400}?pendingSnapshots:\s*pendingSaveSnapshots/.test(editorSource),
-                'saveResult 는 기억해 둔 스냅샷 맵을 판정에 넘겨야 한다'
-            );
-            // 응답 처리에서 dirty 를 다시 계산했으면 그 결과를 **반드시** host 로
-            // 보내야 한다. setModified 는 값이 안 바뀌면 아무것도 보내지 않으므로
-            // (저장 직후 host 는 이미 clean 이다) 여기서는 강제 동기화를 쓴다.
-            // dirty 는 **ack 한 메시지에** 실어 원자적으로 넘긴다. 따로 보내면
-            // 아직 ack 대기 중이라는 이유로 버려지고, ack 는 복원하지 않아
-            // 정상 저장인데도 host 가 dirty 로 남는다.
-            assert.ok(
-                /command: 'saveAck', seq: msg\.seq, dirty: ackDirty/.test(editorSource),
-                'saveAck 가 최종 dirty 를 함께 실어야 한다'
-            );
-            // 판정 기준은 **DOM 입력을 반영한 draft** 다. "활성 셀이 있으면
-            // 무조건 dirty" 로 때우면, 값을 바꾸지 않고 셀을 클릭만 해도 저장 뒤
-            // 영원히 dirty 로 남는다 (그 뒤 blur 는 값이 그대로면 commitCell 의
-            // changed 분기를 타지 않아 dirty 를 다시 계산하지 않는다).
-            assert.ok(
-                /currentSnapshot:\s*draft\.snapshot/.test(editorSource),
-                'saveResult 는 커밋된 data 가 아니라 활성 셀 draft 로 dirty 를 판정해야 한다'
-            );
-            assert.ok(
-                /const ackDirty = decision\.dirty \|\| !draft\.valid/.test(editorSource),
-                'draft 로 표현할 수 없는 미커밋 입력(mid-edit invalid JSON)만 무조건 dirty 여야 한다'
-            );
-            // 다시 채워 넣는 recovery 도 같은 draft 여야 한다 — 커밋된 data 를
-            // 보내면 응답을 기다리는 동안 친 입력이 그대로 덮인다. 무엇을 보내는지
-            // (draft.data 가 아니라 recoveryData) 는 아래 전용 테스트가 본다.
-            assert.ok(
-                /if\s*\(ackDirty && draft\.recoveryData !== undefined\)\s*\{/.test(editorSource),
-                'saveResult 는 dirty 이고 보낼 draft 가 있을 때 recovery 를 되돌려 채워야 한다'
-            );
-            // 남의 세션 응답으로 pending 을 지우면, 정작 자기 응답이 왔을 때
-            // 스냅샷을 못 찾아 "알 수 없는 seq" 경로로 떨어진다.
-            assert.ok(
-                /decision\.kind\s*!==\s*'ignore'[\s\S]{0,120}?pendingSaveSnapshots\.delete/.test(editorSource),
-                "ignore 판정에서는 pendingSaveSnapshots 를 건드리지 않아야 한다"
-            );
-        });
-
-        test('webview 는 들어오는 메시지의 세션을 확인한다', () => {
-            // host 가 파일을 바꿔 열면 이전 파일의 지연된 loadData 가 이 webview 로
-            // 올 수 있다 — 화면이 남의 데이터로 바뀐 뒤 이어서 저장하면 이 파일에
-            // 남의 데이터가 쓰인다.
-            const listener = editorSource.match(/window\.addEventListener\('message',[\s\S]{0,900}?msg\.command === 'loadData'/);
-            assert.ok(listener, 'could not locate the webview message listener');
-            assert.ok(
-                /msg\.session !== SESSION_ID/.test(listener![0]),
-                'webview 는 loadData 를 처리하기 전에 세션을 확인해야 한다'
-            );
-        });
-
-        test('webview 의 currentBaseline 이 pending 스냅샷을 우선한다', () => {
-            // 규칙 자체(pending 우선, 없으면 fallback)는 번들의 effectiveBaseline
-            // 에 있고 단위테스트도 그쪽이다. 여기서 볼 것은 **webview 가 무엇을
-            // 넘기는가** 다 — 인자 순서가 뒤집히면 조용히 정반대로 동작한다.
-            assert.ok(
-                /function currentBaseline\(\) \{\s*return effectiveBaseline\(pendingSaveSnapshots, lastSavedSnapshot\);/.test(editorSource),
-                'currentBaseline 은 effectiveBaseline(pendingSaveSnapshots, lastSavedSnapshot) 이어야 한다'
-            );
-        });
-
-        test('baseline 을 갈아치우는 두 경로가 모두 pending 저장을 무효화한다', () => {
-            // 디스크가 우리가 저장한 것이 아니게 되는 경로(외부 변경 Keep,
-            // baseline-unknown)에서 pending 을 남겨 두면, 뒤늦게 도착한
-            // saveResult 가 baseline 을 그 저장 내용으로 되돌려 화면과 디스크가
-            // 다른데도 clean 이 될 수 있다.
-            for (const command of ['setSavedBaseline', 'markBaselineUnknown']) {
-                const branch = editorSource.match(
-                    new RegExp("msg\\.command === '" + command + "'\\)[\\s\\S]{0,1400}?\\n        \\}")
-                );
-                assert.ok(branch, `could not locate the webview ${command} branch`);
-                assert.ok(
-                    /pendingSaveSnapshots\.clear\(\)/.test(branch![0]),
-                    `${command} 는 진행 중이던 저장 기록을 무효화해야 한다`
-                );
-            }
-        });
-
-        test('webview 가 decideSaveResult 에 판정에 필요한 것을 다 넘긴다', () => {
-            // 판정 규칙(세션 불일치는 ignore · 모르는 seq 는 무조건 dirty)은
-            // 번들로 갔고 단위테스트도 그쪽이다. 인라인에 남은 책임은 **인자를
-            // 빠짐없이 넘기는 것** 뿐이라, 여기서는 그것만 본다. 하나라도 빠지면
-            // undefined 가 들어가 판정이 조용히 어긋난다.
-            const call = editorSource.match(/decideSaveResult\(\{([\s\S]{0,500}?)\}\)/);
-            assert.ok(call, 'webview 가 decideSaveResult 를 부르지 않는다');
-            for (const field of ['message', 'sessionId', 'pendingSnapshots', 'lastSavedSnapshot', 'currentSnapshot']) {
-                assert.ok(
-                    new RegExp(field + '\\s*:').test(call![1]),
-                    `decideSaveResult 호출에 ${field} 가 없다`
-                );
-            }
-        });
-
-        test('host 는 저장 직후 dirty 를 스스로 내리지 않는다', () => {
-            // webview 는 이어진 편집·undo 를 host 에 알리지 않는다 (setModified 는
-            // 값이 바뀔 때만 보내고 snapshot 은 dirty 를 올리지 않는다). host 가
-            // 먼저 clean 이 되면 그 창에서 다른 파일을 열 때 확인창 없이 편집이
-            // 사라진다. 진짜 상태는 saveResult 를 받은 webview 가 돌려준다.
-            // 분기의 끝을 성공 응답 전송으로 잡는다.
-            const saveBranch = editorSource.match(/case 'save':[\s\S]*?settle\(postSaveResult\(true/);
-            assert.ok(saveBranch, "could not locate the host's case 'save' branch");
-            assert.ok(
-                !/currentIsDirty\s*=\s*false/.test(saveBranch![0]),
-                "case 'save' 가 host dirty 를 스스로 내리면 안 된다 — webview 의 saveResult 응답이 유일한 근거다"
-            );
-        });
-
-        test('webview pulls parseValue from the bundle and keeps the string-preservation branch', () => {
-            // Catches the case where someone rewrites the webview but forgets
-            // to keep the string-type-preservation branch that the mirror
-            // tests above rely on.
-            //
-            // 규칙(옛 값이 문자열이면 raw 유지)은 번들의 coerceEditedCellValue
-            // 한 곳에만 있어야 한다. 손으로 다시 쓴 삼항식이 되살아나면 그쪽만
-            // 옛 규칙으로 남아도 아무 검사에 걸리지 않는다 — 실제로 그랬다.
-            assert.ok(
-                /const \{[^}]*\bcoerceEditedCellValue\b[^}]*\} = TaskHubJsonEditorLogic;/.test(editorSource),
-                'webview must pull coerceEditedCellValue from the logic bundle'
-            );
-            assert.ok(
-                !/typeof\s+oldVal\s*===\s*'string'\s*\?/.test(editorSource),
-                '문자열 보존 규칙을 손으로 다시 쓴 자리가 남아 있다 (coerceEditedCellValue 를 부를 것)'
-            );
-            // 인라인에 남은 scalar 자리는 commitCell 하나다 (buildDraftSnapshot
-            // 은 번들로 갔고 그쪽 단위테스트가 같은 규칙을 덮는다).
-            const scalarSites = editorSource.match(/coerceEditedCellValue\(/g) || [];
-            assert.strictEqual(
-                scalarSites.length, 1,
-                `scalar 셀 변환 지점이 번들 함수를 쓰지 않는다 (호출 ${scalarSites.length}회, 1 기대)`
-            );
-        });
-
-        test('webview commitCell still returns false on invalid JSON to block save', () => {
-            // 회귀 가드: invalid JSON 입력 분기는 반드시 `return false`이고
-            // 함수 끝은 `return true` 여야 한다. 이 두 가지를 모두 잃으면
-            // Save 차단이 동작하지 않아 stale data가 디스크에 기록될 수 있다.
-            const commitMatch = editorSource.match(/function commitCell\(td\) \{([\s\S]*?)\n    \}\s*\n/);
-            assert.ok(commitMatch, 'could not locate the webview commitCell function body');
-            const body = commitMatch![1];
-            const returnFalseHits = body.match(/return false;/g) || [];
-            assert.ok(
-                returnFalseHits.length >= 2,
-                'commitCell must return false on every invalid-JSON branch (expected >= 2 occurrences, got ' + returnFalseHits.length + ')'
-            );
-            assert.ok(
-                /return true;\s*\n\s{0,8}\}\s*$/.test(body) || /return true;\s*$/m.test(body),
-                'commitCell must end with `return true;` so successful commits do not falsely block save'
-            );
-        });
-
-        test('webview Save action gates on commitCell return value', () => {
-            // saveAction()이 editing td의 commitCell 결과로 분기해야 invalid
-            // 셀이 있는 동안 호스트로 save 메시지가 나가지 않는다.
-            assert.ok(
-                /if\s*\(\s*editingTd\s*&&\s*!commitCell\(\s*editingTd\s*\)\s*\)\s*\{\s*return;\s*\}/.test(editorSource),
-                'saveAction must abort early when commitCell(editingTd) returns false'
-            );
-        });
-
-        test('webview undo/redo guard against in-progress cell edits', () => {
-            // 셀 편집 중 **키보드** Ctrl+Z 는 브라우저 input 의 기본 undo 에
-            // 양보해야 한다. 이 가드가 사라지면 한 글자 지우려다 직전 행 삭제가
-            // 되돌려지는 사고가 난다.
-            //
-            // 가드는 **keydown 핸들러 쪽에만** 있어야 한다. undo() 자신에 두면
-            // 툴바 ↶ 까지 조용히 먹통이 된다 — 배열 태그의 ✕ / + 가 셀을 편집
-            // 상태로 남기므로(연속 삭제를 위해), 방금 지운 태그를 되돌리려고
-            // 누른 버튼이 아무 일도 하지 않는다. updateUndoRedoButtons 는
-            // historyIndex 만 보므로 버튼은 활성인 채라 신호조차 없다.
-            assert.ok(
-                /Undo\/Redo는 셀 편집 중일 때[\s\S]{0,200}?td\.editing[\s\S]{0,120}?return;/.test(editorSource),
-                'Ctrl+Z 경로가 편집 중인 셀에서 브라우저 기본 undo 에 양보해야 한다'
-            );
-            // 툴바 경로는 반대로 **commit 하고 진행**해야 한다.
-            assert.ok(
-                /function undo\(\) \{\s*if \(!commitActiveCellOrAbort\(\)\) \{ return; \}/.test(editorSource),
-                'undo() 는 편집 중인 셀을 commit 한 뒤 진행해야 한다 (그냥 return 하면 툴바 ↶ 가 먹통이다)'
-            );
-            assert.ok(
-                /function redo\(\) \{\s*if \(!commitActiveCellOrAbort\(\)\) \{ return; \}/.test(editorSource),
-                'redo() 는 편집 중인 셀을 commit 한 뒤 진행해야 한다'
-            );
-        });
-
-        /**
-         * `parseValue` 는 더 이상 미러가 아니다.
-         *
-         * 인라인 사본을 지우고 webview 가 `dist/jsonEditorWebview.js` 의 것을
-         * 그대로 부른다. 그러니 여기서 볼 것은 "두 벌이 같은가" 가 아니라
-         * **한 벌이 진짜로 배달되는가** 다 — 번들이 빌드되지 않았거나 전역
-         * 이름이 어긋나면 인라인 스크립트가 첫 줄에서 죽어 에디터 화면이
-         * 통째로 빈다. 소스 정규식으로는 절대 잡히지 않는 종류의 실패다.
-         */
         test('webview 로직 번들이 인라인 스크립트가 꺼내는 것을 그대로 내보낸다', () => {
             const bundlePath = path.resolve(__dirname, '..', '..', 'dist', 'jsonEditorWebview.js');
             assert.ok(fs.existsSync(bundlePath), `번들이 없다: ${bundlePath}`);
-
             const sandbox: Record<string, unknown> = {};
             vm.runInNewContext(fs.readFileSync(bundlePath, 'utf-8'), sandbox);
             const logic = sandbox.TaskHubJsonEditorLogic as Record<string, unknown> | undefined;
             assert.ok(logic, '번들이 TaskHubJsonEditorLogic 전역을 올리지 않았다');
-
-            // 인라인 스크립트가 실제로 구조분해하는 이름들을 소스에서 뽑아
-            // 대조한다 — 한쪽만 바뀌면 여기서 드러난다.
-            const destructured = editorSource.match(/const \{([^}]+)\} = TaskHubJsonEditorLogic;/);
-            assert.ok(destructured, '인라인 스크립트가 번들에서 무엇을 꺼내는지 찾지 못했다');
-            const names = destructured![1].split(',').map(s => s.trim()).filter(Boolean);
-            assert.ok(names.length > 0, '구조분해 목록이 비어 있다');
-            for (const name of names) {
+            // 생성된 HTML 이 실제로 구조분해하는 이름들 — 한쪽만 바뀌면 여기서 드러난다.
+            for (const name of destructuredNames()) {
                 assert.strictEqual(typeof logic![name], 'function', `번들에 ${name} 이 없다`);
             }
-
             // 번들이 옛 산출물이면 여기서 드러난다.
             const fixtures: string[] = [
-                '', 'null', 'true', 'false',
-                '0', '42', '-3.14', '00123',
-                ' ', '   ', 'hello', 'NaN', 'Infinity', '-Infinity',
-                '1e10', '0xFF', '  42  '
+                '', 'null', 'true', 'false', '0', '42', '-3.14', '00123',
+                ' ', '   ', 'hello', 'NaN', 'Infinity', '-Infinity', '1e10', '0xFF', '  42  '
             ];
             const bundled = logic!.parseValue as (s: string) => unknown;
             for (const input of fixtures) {
-                assert.deepStrictEqual(
-                    bundled(input),
-                    parseValue(input),
-                    `번들의 parseValue 가 모듈과 다르다: ${JSON.stringify(input)}`
-                );
+                assert.deepStrictEqual(bundled(input), parseValue(input), `번들의 parseValue 가 모듈과 다르다: ${JSON.stringify(input)}`);
             }
         });
 
-        test('번들로 옮긴 이름의 인라인 사본이 남아 있지 않다', () => {
+        test('번들로 옮긴 이름의 인라인 사본이 생성된 스크립트에 남아 있지 않다', () => {
             // 사본이 되살아나면 번들 쪽과 다시 두 벌이 되고, 그 순간부터 둘은
-            // 어긋나기 시작한다 — 이 이관이 없애려던 상태 그대로다. 게다가
-            // `const x` 와 `function x` 가 같은 스코프에서 겹치면 SyntaxError 라
-            // 화면이 통째로 빈다.
-            //
-            // 검사 대상은 구조분해 목록에서 뽑는다 — 앞으로 옮기는 것들이
-            // 자동으로 포함된다.
-            const destructured = editorSource.match(/const \{([^}]+)\} = TaskHubJsonEditorLogic;/);
-            assert.ok(destructured, '번들 구조분해 문장을 찾지 못했다');
-            const names = destructured![1].split(',').map(n => n.trim()).filter(Boolean);
-            assert.ok(names.length > 0, '구조분해 목록이 비어 있다');
-
-            const withoutDestructure = editorSource.replace(/const \{[^}]*\} = TaskHubJsonEditorLogic;/g, '');
-            for (const name of names) {
+            // 어긋나기 시작한다. 같은 스코프의 사본은 아래 문법 검사가 SyntaxError
+            // 로 잡지만, 안쪽 함수 스코프의 사본은 문법상 멀쩡해서 여기서만 잡힌다.
+            const withoutDestructure = inlineScript().replace(/const \{[^}]*\} = TaskHubJsonEditorLogic;/g, '');
+            for (const name of destructuredNames()) {
                 assert.ok(
                     !new RegExp(`\\bfunction\\s+${name}\\s*\\(|\\b(?:const|let|var)\\s+${name}\\s*=`).test(withoutDestructure),
                     `인라인 ${name} 사본이 다시 생겼다`
@@ -1570,44 +1765,26 @@ suite('JsonEditorUtils Test Suite', () => {
         });
 
         /**
-         * 인라인 스크립트가 **문법적으로** 성립하는지.
-         *
-         * 번들로 옮긴 이름을 구조분해해 놓고 인라인 사본을 지우지 않으면
-         * `const x` 와 `function x` 가 같은 스코프에서 겹쳐 SyntaxError 다.
-         * 이건 템플릿 리터럴 안이라 **tsc 도 eslint 도 보지 못하고**, 실제로 이
-         * 이관 중에 한 번 그렇게 됐다. 결과는 화면이 통째로 빈 에디터다.
-         *
-         * `new Function` 은 본문을 컴파일만 하고 실행하지 않으므로, DOM 없이도
-         * 문법 오류만 골라낼 수 있다.
+         * 번들로 옮긴 이름을 구조분해해 놓고 인라인 사본을 지우지 않으면 `const x`
+         * 와 `function x` 가 같은 스코프에서 겹쳐 SyntaxError 다. 템플릿 리터럴
+         * 안이라 tsc 도 eslint 도 보지 못한다. `new Function` 은 컴파일만 한다.
          */
         test('인라인 webview 스크립트가 문법적으로 성립한다', () => {
-            const html = getWebviewContent(
-                { rows: [{ a: 1 }] }, undefined, '/tmp/t.json', fakeWebview, false, 7,
-                'https://test.invalid/jsonEditorWebview.js'
-            );
-            // src 를 가진 번들 태그는 본문이 없으므로 이 정규식에 걸리지 않는다.
-            const inline = html.match(/<script nonce="[^"]+">\n([\s\S]*?)<\/script>/);
-            assert.ok(inline, '인라인 script 본문을 찾지 못했다');
-            assert.ok(inline![1].includes('TaskHubJsonEditorLogic'), '엉뚱한 script 를 잡았다');
             assert.doesNotThrow(
-                () => new Function(inline![1]),
+                () => new Function(inlineScript()),
                 '인라인 webview 스크립트에 문법 오류가 있다 (번들로 옮긴 이름의 사본이 남았는지 확인)'
             );
         });
 
         test('로직 번들이 인라인 스크립트보다 먼저 로드된다', () => {
             // 순서가 뒤집히면 인라인 스크립트가 전역을 못 찾고 첫 줄에서 죽는다.
-            const html = getWebviewContent(
-                { rows: [{ a: 1 }] }, undefined, '/tmp/t.json', fakeWebview, false, 7,
-                'https://test.invalid/jsonEditorWebview.js'
-            );
-            const bundleTag = html.indexOf('src="https://test.invalid/jsonEditorWebview.js"');
+            const bundleTag = html.indexOf(`src="${HARNESS_LOGIC_URI}"`);
             const inlineUse = html.indexOf('= TaskHubJsonEditorLogic;');
             assert.ok(bundleTag > -1, '번들 script 태그가 없다');
             assert.ok(inlineUse > -1, '인라인 스크립트가 번들을 쓰지 않는다');
             assert.ok(bundleTag < inlineUse, '번들이 인라인 스크립트보다 뒤에 있다');
-            // nonce 는 **CSP 에 적힌 그 값**이어야 한다. 있기만 하고 값이 다르면
-            // 브라우저가 조용히 차단해 화면만 빈다 — 태그의 존재로는 못 잡는다.
+            // nonce 는 **CSP 에 적힌 그 값**이어야 한다. 값이 다르면 브라우저가
+            // 조용히 차단해 화면만 빈다 — 태그의 존재로는 못 잡는다.
             const cspNonce = html.match(/script-src 'nonce-([^']+)'/);
             assert.ok(cspNonce, 'CSP 에서 script-src nonce 를 찾지 못했다');
             const tagNonce = html.match(/<script nonce="([^"]+)" src="https:\/\/test\.invalid/);
@@ -1615,478 +1792,493 @@ suite('JsonEditorUtils Test Suite', () => {
             assert.strictEqual(tagNonce![1], cspNonce![1], '번들 script 의 nonce 가 CSP 와 다르다');
         });
 
-        test('every mutation site pushes to history', () => {
-            // 회귀 가드: 새 mutation 경로를 추가하면서 pushHistory 호출을
-            // 빠뜨리면 그 편집은 Undo로 되돌릴 수 없게 된다. 현재 webview에서
-            // 데이터가 변하는 경로는 정확히 다음과 같다.
-            // 버튼 배선은 **블록을 통째로 떼어** 그 안을 본다. 문자 창으로 보면
-            // 두 가지로 샌다: 핸들러가 길어지면 창 밖으로 밀려 거짓 실패가 나고,
-            // 반대로 이웃 블록의 pushHistory() 에 걸려 거짓 통과도 한다
-            // (commitCell 이 실제로 그렇게 통과하고 있었다).
-            const wiredMarkers = [
-                'data-remove-arr',   // tag 삭제
-                'data-add-arr',      // tag 추가
-                'data-convert',      // string ↔ array · scalar 타입 변환
-                'data-delete-row'    // 행 삭제
-            ];
-            for (const marker of wiredMarkers) {
-                const block = editorSource.match(new RegExp(
-                    "document\\.querySelectorAll\\('\\[" + marker + "\\]'\\)\\.forEach\\([\\s\\S]*?\\n        \\}\\);"
-                ));
-                assert.ok(block, `${marker} 배선 블록을 찾지 못했다`);
-                // 블록이 더 깊이 들여쓰기되면 종결자가 **다음 블록의** 8칸
-                // `});` 에 걸려 두 배선을 통째로 삼킨다. 그러면 이웃의
-                // pushHistory() 로 거짓 통과한다 — 창 방식에서 옮겨 온 결함이라
-                // 여기서도 같이 끊는다 (extractWiring 이 쓰는 것과 같은 검사).
-                const handlerCount = block![0].split("addEventListener('click'").length - 1;
-                assert.strictEqual(handlerCount, 1, `${marker} 배선 추출이 이웃 블록까지 삼켰다`);
-                assert.ok(
-                    /pushHistory\(\)/.test(block![0]),
-                    'mutation path "' + marker + '" must call pushHistory() inside its own wiring block'
-                );
+        test('하네스가 실제 스크립트를 오류 없이 부팅한다', () => {
+            // 아래 실행 테스트들의 전제. 부팅에서 던지면 다른 실패가 전부 가려진다.
+            const h = bootWebviewWith({ rows: [{ a: 1, tags: [1, 2], note: 'x\ny', obj: { k: 1 } }] });
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: 1, tags: [1, 2], note: 'x\ny', obj: { k: 1 } }] });
+            assert.strictEqual(h.state().modified, false);
+            assert.deepStrictEqual(h.dom.table.cells.map(c => c.kind), ['input', 'array', 'textarea', 'json']);
+            // attachCellEvents 가 모델 값을 컨트롤에 넣었다 — 표 DOM 배선이 성립했다는 뜻.
+            assert.strictEqual(h.cell(0, 'a').editors[0].value, '1');
+            assert.deepStrictEqual(h.cell(0, 'tags').editors.map(e => e.value), ['1', '2']);
+        });
+    });
+
+    /**
+     * 저장 요청과 응답 (실제 webview 스크립트).
+     *
+     * `saveResult` 가 **응답 시점의** data 를 saved baseline 으로 잡으면, host 가
+     * 파일을 쓰는 사이의 편집이 "저장됨"으로 표시된다 (디스크=A, 화면=B, dirty=false
+     * → 닫으면 B 소실). baseline 은 save 를 보낸 시점의 스냅샷이어야 하고, 그것을
+     * seq 로 짝지어 둔다. 판정 규칙 자체는 위 `decideSaveResult` 스위트가 덮고,
+     * 여기서는 webview 가 그 판정에 무엇을 넘기고 결과를 어떻게 쓰는지 본다.
+     */
+    suite('webview 저장 흐름 (실행)', () => {
+        test('Save 는 보낸 시점의 스냅샷을 seq 로 기억하고 응답이 그것을 baseline 으로 삼는다', () => {
+            const h = bootWebviewWith({ rows: [{ a: 'x' }] });
+            h.edit(0, 'a', 'y');
+            h.click('btnSave');
+            const sent = { rows: [{ a: 'y' }] };
+            assert.deepStrictEqual(h.commands('save'), [{ command: 'save', data: sent, seq: 1, session: h.session, revision: h.state().editRevision }]);
+            assert.deepStrictEqual(h.state().pending, [[1, JSON.stringify(sent)]]);
+
+            // 응답을 기다리는 사이의 편집.
+            h.edit(0, 'a', 'z');
+            h.clearPosted();
+            h.send({ command: 'saveResult', success: true, seq: 1 });
+
+            assert.strictEqual(h.state().lastSavedSnapshot, JSON.stringify(sent), '응답 시점이 아니라 보낸 시점의 스냅샷이 baseline 이어야 한다');
+            assert.deepStrictEqual(h.state().pending, []);
+            assert.strictEqual(h.state().modified, true);
+            assert.deepStrictEqual(h.commands('saveAck').map(m => [m.seq, m.dirty]), [[1, true]], 'saveAck 가 최종 dirty 를 함께 실어야 한다');
+            assert.deepStrictEqual(h.commands('snapshot').map(m => m.data), [{ rows: [{ a: 'z' }] }],
+                'host 가 저장하며 비운 recovery 를 아직 저장되지 않은 편집으로 다시 채워야 한다');
+            assert.deepStrictEqual(h.modifiedValues(), [], 'dirty 는 saveAck 하나로만 알린다');
+        });
+
+        test('응답 전 옛 내용으로 undo 하면 dirty 다 (진행 중 저장이 기준이다)', () => {
+            const h = bootWebviewWith({ rows: [{ a: 'x' }] });
+            h.edit(0, 'a', 'y');
+            h.click('btnSave');
+            h.clearPosted();
+            h.click('btnUndo');
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: 'x' }] });
+            // lastSavedSnapshot(=x) 과 비교하면 clean 이 되어 recovery 를 보내지 않는다.
+            assert.strictEqual(h.state().modified, true, '디스크에 들어가는 것은 y 다');
+            assert.deepStrictEqual(h.commands('snapshot').map(m => m.data), [{ rows: [{ a: 'x' }] }]);
+        });
+
+        test('값을 바꾸지 않고 셀만 열어 둔 채 응답을 받으면 clean 이다', () => {
+            const h = bootWebviewWith({ rows: [{ a: 'x' }] });
+            h.edit(0, 'a', 'y');
+            h.click('btnSave');
+            h.open(0, 'a');
+            h.clearPosted();
+            h.send({ command: 'saveResult', success: true, seq: 1 });
+            assert.deepStrictEqual(h.commands('saveAck').map(m => m.dirty), [false]);
+            assert.strictEqual(h.state().modified, false);
+        });
+
+        test('응답을 기다리는 동안 친 미커밋 입력은 dirty 로 남고 recovery 로 간다', () => {
+            const h = bootWebviewWith({ rows: [{ a: 'x' }] });
+            h.click('btnSave');
+            h.type(h.open(0, 'a'), 'typed');
+            h.clearPosted();
+            h.send({ command: 'saveResult', success: true, seq: 1 });
+            assert.deepStrictEqual(h.commands('saveAck').map(m => m.dirty), [true]);
+            assert.deepStrictEqual(h.commands('snapshot').map(m => m.data), [{ rows: [{ a: 'typed' }] }]);
+        });
+
+        test('표현할 수 없는 미커밋 입력(mid-edit invalid JSON)은 무조건 dirty 다', () => {
+            const h = bootWebviewWith({ rows: [{ obj: { k: 1 } }] });
+            h.click('btnSave');
+            h.type(h.open(0, 'obj'), '{"k":');
+            h.clearPosted();
+            h.send({ command: 'saveResult', success: true, seq: 1 });
+            assert.deepStrictEqual(h.commands('saveAck').map(m => m.dirty), [true]);
+        });
+
+        test('모르는 seq 의 응답은 화면이 baseline 과 같아도 dirty 로 남긴다', () => {
+            const h = bootWebviewWith({ rows: [{ a: 'x' }] });
+            h.send({ command: 'saveResult', success: true, seq: 99 });
+            assert.deepStrictEqual(h.commands('saveAck').map(m => [m.seq, m.dirty]), [[99, true]]);
+        });
+
+        test('다른 세션의 응답은 pending 을 건드리지 않고 ack 도 보내지 않는다', () => {
+            const h = bootWebviewWith({ rows: [{ a: 'x' }] });
+            h.click('btnSave');
+            h.clearPosted();
+            h.send({ command: 'saveResult', success: true, seq: 1, session: h.session + 1 });
+            assert.strictEqual(h.state().pending.length, 1);
+            assert.deepStrictEqual(h.posted, []);
+        });
+
+        test('webview 는 다른 세션의 loadData 로 화면을 바꾸지 않는다', () => {
+            // host 가 파일을 바꿔 열면 이전 파일의 지연된 loadData 가 이 webview 로
+            // 올 수 있다 — 화면이 남의 데이터로 바뀐 뒤 저장하면 이 파일에 쓰인다.
+            const h = bootWebviewWith({ rows: [{ a: 'x' }] });
+            const revision = h.state().editRevision;
+            h.send({ command: 'loadData', data: { rows: [{ a: 'other' }] }, revision, loadId: 1, session: h.session + 1 });
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: 'x' }] });
+            assert.deepStrictEqual(h.posted, []);
+            // 양성 대조: 같은 세션이면 적용하고 확인을 보낸다.
+            h.send({ command: 'loadData', data: { rows: [{ a: 'mine' }] }, revision, loadId: 2 });
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: 'mine' }] });
+            assert.deepStrictEqual(h.commands('loadAck').map(m => [m.loadId, m.accepted]), [[2, true]]);
+        });
+
+        for (const command of ['setSavedBaseline', 'markBaselineUnknown']) {
+            test(`${command} 는 진행 중이던 저장 기록을 무효화한다`, () => {
+                // 디스크가 우리가 저장한 것이 아니게 됐다. pending 을 남겨 두면 뒤늦게
+                // 도착한 saveResult 가 baseline 을 그 저장 내용으로 되돌려, 화면과
+                // 디스크가 다른데도 clean 이 된다.
+                const h = bootWebviewWith({ rows: [{ a: 'x' }] });
+                h.edit(0, 'a', 'y');
+                h.click('btnSave');
+                h.send(command === 'setSavedBaseline' ? { command, data: { rows: [{ a: 'external' }] } } : { command });
+                assert.deepStrictEqual(h.state().pending, []);
+                h.clearPosted();
+                h.send({ command: 'saveResult', success: true, seq: 1 });
+                assert.notStrictEqual(h.state().lastSavedSnapshot, JSON.stringify({ rows: [{ a: 'y' }] }));
+                assert.deepStrictEqual(h.commands('saveAck').map(m => m.dirty), [true]);
+            });
+        }
+
+        test('편집 중인 셀이 invalid 면 Save 와 Ctrl+S 가 저장 요청을 보내지 않는다', () => {
+            // commitCell 의 false 반환이 Save 를 막는 유일한 근거다. 이게 사라지면
+            // invalid 입력이 남은 채 stale data 가 디스크에 기록된다.
+            for (const [label, value] of [['scalar json-edit', '{"k":'], ['array json-edit', '[1,']] as const) {
+                const data = label === 'scalar json-edit' ? { rows: [{ obj: { k: 1 } }] } : { rows: [{ list: [{ k: 1 }] }] };
+                const col = label === 'scalar json-edit' ? 'obj' : 'list';
+                const h = bootWebviewWith(data);
+                h.type(h.open(0, col), value);
+                h.click('btnSave');
+                assert.ok(h.shortcut('s'), 'Ctrl+S 는 브라우저 기본 저장을 막아야 한다');
+                assert.deepStrictEqual(h.commands('save'), [], `${label}: invalid 셀이 있는데 저장 요청이 나갔다`);
+                assert.ok(h.cell(0, col).td.classes.has('editing'), `${label}: 거부된 셀은 편집 상태로 남아야 한다`);
+                // 양성 대조: 고치면 같은 경로로 저장된다.
+                h.type(h.cell(0, col).editors[0], label === 'scalar json-edit' ? '{"k":2}' : '[{"k":2}]');
+                h.click('btnSave');
+                assert.strictEqual(h.commands('save').length, 1, `${label}: 고친 뒤에는 저장돼야 한다`);
+                assert.deepStrictEqual(h.commands('save')[0].data, label === 'scalar json-edit' ? { rows: [{ obj: { k: 2 } }] } : { rows: [{ list: [{ k: 2 }] }] });
             }
-            // 블록 모양이 아닌 두 경로는 문자 창으로 남긴다.
-            for (const marker of ['dragSrcIdx', 'btnAddRow']) {
-                const re = new RegExp(marker + '[\\s\\S]{0,1200}?pushHistory\\(\\)');
-                assert.ok(
-                    re.test(editorSource),
-                    'mutation path "' + marker + '" must call pushHistory() within the same handler'
-                );
-            }
-
-            // `commitCell` 은 문자 창(window)으로 볼 수 없다. 이 이름은 다른
-            // 핸들러의 **호출**로도 여러 번 나오므로, 창 안에 우연히 들어온
-            // 이웃 블록의 pushHistory() 로 통과해 버린다 — 실제로 그렇게 통과하고
-            // 있었다. 정의(2715행)와 그 pushHistory() 는 69 행 떨어져 창 밖인데,
-            // 무관한 keydown 핸들러의 `commitCell(...)` 호출이 ✕ 핸들러의
-            // pushHistory() 창에 걸려 있었을 뿐이다. 사이에 몇 줄이 들어오자
-            // 드러났다. 정의를 통째로 떼어 그 안을 본다.
-            const commitCellBody = editorSource.match(/\n {4}function commitCell\(td\) \{[\s\S]*?\n {4}\}/);
-            assert.ok(commitCellBody, 'webview 스크립트에서 function commitCell 을 찾지 못했다');
-            assert.ok(
-                /pushHistory\(\)/.test(commitCellBody![0]),
-                'mutation path "commitCell" must call pushHistory() inside its own body'
-            );
         });
 
-        test('row-shifting mutations call commitActiveCellOrAbort first', () => {
-            // 회귀 가드: blur 100ms timeout이 활성 셀 commit을 지연시키는 동안
-            // 다른 행 삭제/드래그/추가/convert 가 일어나면 stale td.dataset.row로
-            // 엉뚱한 행에 쓰거나 detach 된 td 의 isConnected 가드로 commit 이
-            // skip 되어 사용자 입력이 사라진다. renderTable 을 호출하는 모든
-            // 핸들러는 mutation 전에 commitActiveCellOrAbort()를 호출하고
-            // false면 return해야 한다.
-            // 버튼 배선은 블록을 통째로 떼어 본다. 문자 창은 핸들러에 무엇이
-            // 붙느냐에 따라 거짓 실패·거짓 통과를 낸다 — 실제로 convert 에
-            // keydown 리스너가 하나 늘자 창 밖으로 밀려 났다.
-            for (const marker of ['data-delete-row', 'data-convert']) {
-                const block = editorSource.match(new RegExp(
-                    "document\\.querySelectorAll\\('\\[" + marker + "\\]'\\)\\.forEach\\([\\s\\S]*?\\n        \\}\\);"
-                ));
-                assert.ok(block, `${marker} 배선 블록을 찾지 못했다`);
-                assert.ok(
-                    /if\s*\(\s*!commitActiveCellOrAbort\(\)\s*\)/.test(block![0]),
-                    'row-shifting handler "' + marker + '" must guard with `if (!commitActiveCellOrAbort()) { return; }` before mutating'
-                );
-            }
-            for (const marker of ['dragstart', 'btnAddRow']) {
-                const re = new RegExp(marker + '[\\s\\S]{0,500}?if\\s*\\(\\s*!commitActiveCellOrAbort\\(\\)\\s*\\)');
-                assert.ok(
-                    re.test(editorSource),
-                    'row-shifting handler "' + marker + '" must guard with `if (!commitActiveCellOrAbort()) { return; }` before mutating'
-                );
+        test('표현할 수 없는 숫자를 친 단일 셀도 commit 을 거부하고 저장을 막는다', () => {
+            const h = bootWebviewWith({ rows: [{ n: 1 }] });
+            h.type(h.open(0, 'n'), '1e400');
+            h.click('btnSave');
+            assert.deepStrictEqual(h.commands('save'), []);
+            assert.ok(h.cell(0, 'n').td.classes.has('editing'));
+            assert.deepStrictEqual(h.state().data, { rows: [{ n: 1 }] });
+        });
+    });
+
+    /** baseline 이 무엇인지 (부팅·baseline unknown). */
+    suite('webview saved baseline (실행)', () => {
+        test('baseline 을 모르는 채 부팅하면 빈 객체 데이터도 dirty 로 시작한다', () => {
+            // sentinel 은 JSON.stringify 결과와 절대 같을 수 없는 값이어야 한다.
+            // '{}' 나 'null' 이면 사용자가 실제로 그 값을 편집할 때 clean 이 되어
+            // host 가 recovery 를 비운다.
+            for (const data of [{}, { rows: [] }]) {
+                const h = bootWebviewWith(data, { baselineUnknown: true });
+                assert.strictEqual(h.state().modified, true, `${JSON.stringify(data)} 가 baseline-unknown 과 충돌했다`);
+                assert.deepStrictEqual(h.commands('snapshot').map(m => m.data), [data]);
             }
         });
 
-        test('blur commit timeout checks td.isConnected', () => {
-            // 회귀 가드: 100ms 지연 commit이 detach된 td를 만나도 commit이
-            // 진행되지 않도록. (commitActiveCellOrAbort 가드와 함께 defense
-            // in depth 로 동작한다.)
-            const isConnectedHits = (editorSource.match(/td\.isConnected\s*&&\s*td\.classList\.contains\('editing'\)/g) || []);
-            assert.ok(
-                isConnectedHits.length >= 2,
-                'blur timeout(s) must check td.isConnected before commitCell to avoid stale-row commits (expected >= 2 occurrences for input + textarea, got ' + isConnectedHits.length + ')'
-            );
+        test('markBaselineUnknown 뒤에는 원래 내용으로 되돌아가도 clean 이 되지 않는다', () => {
+            const h = bootWebviewWith({ rows: [{ a: 'x' }] });
+            h.send({ command: 'markBaselineUnknown' });
+            assert.deepStrictEqual(h.modifiedValues(), [true]);
+            h.edit(0, 'a', 'y');
+            h.click('btnUndo');
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: 'x' }] });
+            assert.strictEqual(h.state().modified, true, 'baseline 을 모르는데 옛 디스크 내용에 닿았다고 clean 이 됐다');
         });
 
-        test('restoreFromHistoryIndex sends snapshot only when dirty after restore', () => {
-            // 회귀 가드: undo로 saved 상태에 도달했을 때 clean snapshot을
-            // 보내면 host가 modified=false로 비운 recovery 엔트리에 곧바로
-            // clean 데이터를 다시 써, 다음 reopen에서 의미 없는 복구 프롬프트가
-            // 뜬다. 분기 안에서만 'snapshot' postMessage가 일어나야 한다.
-            const restoreMatch = editorSource.match(/function restoreFromHistoryIndex\(idx\) \{([\s\S]*?)\n    \}/);
-            assert.ok(restoreMatch, 'could not locate restoreFromHistoryIndex body');
-            const body = restoreMatch![1];
-            assert.ok(
-                /if\s*\(\s*dirtyNow\s*\)\s*\{[\s\S]*?postMessage\(\s*\{\s*command:\s*'snapshot'/.test(body),
-                'restoreFromHistoryIndex must gate `command: \'snapshot\'` on dirtyNow'
-            );
-            // Sanity check: 분기 밖에 또 다른 postMessage('snapshot')이 없어야 한다.
-            const all = body.match(/postMessage\(\s*\{\s*command:\s*'snapshot'/g) || [];
-            assert.strictEqual(
-                all.length, 1,
-                'restoreFromHistoryIndex should send the snapshot exactly once (within the dirty branch)'
-            );
+        test('복구 데이터로 부팅하면 디스크 데이터가 saved baseline 이다', () => {
+            const recovered = bootWebviewWith({ rows: [{ a: 'unsaved' }] }, { saved: { rows: [{ a: 'disk' }] } });
+            assert.strictEqual(recovered.state().modified, true);
+            assert.strictEqual(recovered.state().lastSavedSnapshot, JSON.stringify({ rows: [{ a: 'disk' }] }));
+            assert.deepStrictEqual(recovered.commands('snapshot').map(m => m.data), [{ rows: [{ a: 'unsaved' }] }],
+                '복구 부팅은 host recovery 를 최신화하려고 한 번 보낸다');
+            // 디스크 내용으로 고치면 clean 이 된다 — baseline 이 savedSnapshot 이라는 증거.
+            recovered.edit(0, 'a', 'disk');
+            assert.strictEqual(recovered.state().modified, false);
+
+            const plain = bootWebviewWith({ rows: [{ a: 'x' }] });
+            assert.strictEqual(plain.state().modified, false);
+            assert.deepStrictEqual(plain.commands('snapshot'), []);
+        });
+    });
+
+    /** undo/redo 와 dirty 송신 정책 (실행). */
+    suite('webview 히스토리와 dirty (실행)', () => {
+        test('수동 revert(값 → 다른 값 → 원래 값)는 dirty 를 내리고 snapshot 을 보내지 않는다', () => {
+            // 셀 입력은 keystroke draft 가 먼저 dirty 를 바꾸므로, dirty 판정이
+            // pushHistory 한 곳에만 걸리는 변환 버튼으로 왕복한다 ("5" → 5 → "5").
+            const h = bootWebviewWith({ rows: [{ a: '5' }] });
+            h.cell(0, 'a').convert.retype.click();
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: 5 }] });
+            assert.deepStrictEqual(h.modifiedValues(), [true]);
+            assert.deepStrictEqual(h.commands('snapshot').map(m => m.data), [{ rows: [{ a: 5 }] }]);
+            h.clearPosted();
+            h.cell(0, 'a').convert.retype.click();
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: '5' }] });
+            assert.deepStrictEqual(h.modifiedValues(), [false]);
+            assert.deepStrictEqual(h.commands('snapshot'), [], 'clean 으로 돌아왔는데 recovery 를 다시 채웠다');
         });
 
-        test('cancelCell reconciles draft snapshot/dirty state on Escape', () => {
-            // 회귀 가드: cancelCell 이 단순히 td.editing 클래스만 제거하면, 입력 중
-            // 매 keystroke 마다 sendDraftSnapshot 이 host 에 누적시킨 draft snapshot
-            // 과 modified=true 가 그대로 남아 — (1) reopen 시 cancel 한 입력이
-            // "복구하시겠습니까?" 로 되살아나거나, (2) data 는 saved 와 같은데
-            // modified 표시만 남는 false positive 가 생긴다. pushHistory /
-            // restoreFromHistoryIndex 와 동일한 정책(snap vs lastSavedSnapshot
-            // 비교 → setModified(dirtyNow), dirty 일 때만 snapshot 송신) 으로
-            // host 상태를 동기화해야 한다.
-            const cancelMatch = editorSource.match(/function cancelCell\(td\) \{([\s\S]*?)\n    \}/);
-            assert.ok(cancelMatch, 'could not locate cancelCell body');
-            const body = cancelMatch![1];
-            assert.ok(
-                /const\s+dirtyNow\s*=\s*snap\s*!==\s*currentBaseline\(\)/.test(body),
-                'cancelCell must compute dirtyNow from snapshotData() vs lastSavedSnapshot to mirror pushHistory'
-            );
-            assert.ok(
-                /setModified\(\s*dirtyNow\s*\)/.test(body),
-                'cancelCell must call setModified(dirtyNow) so cancelled drafts that reverted to clean turn off the dirty flag (host clears recovery)'
-            );
-            assert.ok(
-                /if\s*\(\s*dirtyNow\s*\)\s*\{[\s\S]*?postMessage\(\s*\{\s*command:\s*'snapshot'/.test(body),
-                'cancelCell must overwrite host recovery with current data when other committed changes remain (gated on dirtyNow)'
-            );
-            // Sanity: snapshot 송신은 정확히 한 번, dirtyNow 분기 안에서만.
-            const all = body.match(/postMessage\(\s*\{\s*command:\s*'snapshot'/g) || [];
-            assert.strictEqual(
-                all.length, 1,
-                'cancelCell should send the snapshot exactly once (within the dirty branch) — outside the branch would re-create a stale recovery entry that the setModified(false) call had cleared'
-            );
+        test('undo 로 저장 상태에 닿으면 snapshot 을 보내지 않고, redo 는 한 번 보낸다', () => {
+            const h = bootWebviewWith({ rows: [{ a: 'x' }] });
+            h.edit(0, 'a', 'y');
+            h.clearPosted();
+            h.click('btnUndo');
+            assert.deepStrictEqual(h.modifiedValues(), [false]);
+            assert.deepStrictEqual(h.commands('snapshot'), []);
+            h.clearPosted();
+            h.click('btnRedo');
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: 'y' }] });
+            assert.deepStrictEqual(h.modifiedValues(), [true]);
+            assert.deepStrictEqual(h.commands('snapshot').map(m => m.data), [{ rows: [{ a: 'y' }] }]);
         });
 
-        test('file watcher uses directory-wide pattern + fsPath gate (avoids brace-escape pitfall)', () => {
-            // 회귀 가드: basename 을 RelativePattern 의 glob 으로 직접 넘기면
-            // 파일명에 `{` `}` 가 있을 때 어떤 escape 도 minimatch 의 brace
-            // 확장과 안전히 호환되지 않는다 (예: `a{b,c}.json` 의 brace 를
-            // character class 로 escape 한 `a[{]b,c[}].json` 도 매치 실패).
-            // 따라서 `*` 로 디렉터리 전체를 보고 콜백의 fsPath 비교로 target
-            // 만 골라내는 패턴을 보존해야 한다.
-            assert.ok(
-                /new\s+vscode\.RelativePattern\(\s*vscode\.Uri\.file\(\s*path\.dirname\(\s*filePath\s*\)\s*\)\s*,\s*'\*'\s*\)/.test(editorSource),
-                'createFileSystemWatcher must use a directory-wide `*` glob (the per-basename escape approach is fragile against brace expansion)'
-            );
-            // basename + escape 패턴이 부활하지 않았는지 — escape regex 가 다시
-            // 등장하면 brace 파일명에서 매치 실패가 되살아난다.
-            assert.ok(
-                !/\.replace\(\s*\/\[\*\?\[\{\}\]\/g/.test(editorSource),
-                'basename glob escape must not return — minimatch brace expansion makes it unsafe (use directory-wide pattern instead)'
-            );
-            assert.ok(
-                /path\.normalize\(\s*changedUri\.fsPath\s*\)\s*!==\s*[a-zA-Z]+/.test(editorSource),
-                'external-change handler must compare path.normalize(changedUri.fsPath) against the target path so the directory-wide pattern only triggers for the actual file'
-            );
+        test('Escape 취소는 dirty 와 recovery 를 커밋된 상태에 맞춘다', () => {
+            const h = bootWebviewWith({ rows: [{ a: 'x', b: 'p' }] });
+            // 다른 변경 없이 입력만 하다 취소 → clean 으로 돌아간다.
+            const editor = h.open(0, 'a');
+            h.type(editor, 'typed');
+            assert.strictEqual(h.state().modified, true);
+            h.clearPosted();
+            editor.fire('keydown', { key: 'Escape' });
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: 'x', b: 'p' }] });
+            assert.deepStrictEqual(h.modifiedValues(), [false]);
+            assert.deepStrictEqual(h.commands('snapshot'), [], '취소한 입력이 recovery 로 되살아나면 안 된다');
+
+            // 커밋된 다른 변경이 남아 있으면 dirty 를 유지하고 recovery 를 커밋 데이터로 덮는다.
+            h.edit(0, 'b', 'q');
+            const other = h.open(0, 'a');
+            h.type(other, 'typed again');
+            h.clearPosted();
+            other.fire('keydown', { key: 'Escape' });
+            assert.strictEqual(h.state().modified, true);
+            assert.deepStrictEqual(h.commands('snapshot').map(m => m.data), [{ rows: [{ a: 'x', b: 'q' }] }]);
         });
 
-        test('external-change Keep branch must NOT overwrite host isRootArray', () => {
-            // 회귀 가드: Keep 은 사용자의 *편집본* 을 보존하기로 한 결정 — 디스크가
-            // shape 가 다르더라도(array → object 등) host 의 isRootArray 는 user
-            // data 의 root shape 를 가리키므로 그대로 둬야 한다. 디스크 shape 으로
-            // 덮어쓰면 다음 save 에서 unwrapIfRootArray 가 잘못 동작해, array 형태
-            // 의 user data 가 디스크에 `{"_rootArray":[...]}` object 로 기록된다.
-            const keepBranch = editorSource.match(/if\s*\(\s*choice\s*!==\s*reloadLabel\s*\|\|\s*keepNewEdits\s*\)\s*\{([\s\S]*?)\n\s{12}\}/);
-            assert.ok(keepBranch, 'could not locate Keep branch body');
-            const body = keepBranch![1];
-            assert.ok(
-                !/isRootArray\s*=\s*newWrapped\.isRootArray/.test(body),
-                'Keep branch must NOT assign newWrapped.isRootArray to host isRootArray — that overwrites the user-edit shape with disk shape and corrupts subsequent saves'
-            );
-            // wrapIfArray 호출은 webview 에 보낼 wrapped data 를 만들기 위해
-            // 여전히 필요하지만, 그 결과의 isRootArray 는 host 에 반영하면 안 된다.
-            assert.ok(
-                /wrapIfArray\(\s*newDiskParsed\s*\)/.test(body),
-                'Keep branch must still call wrapIfArray() on the new disk content to derive the wrapped form passed to the webview'
-            );
+        test('Ctrl+Z 는 편집 중인 셀에서 브라우저 기본 undo 에 양보한다', () => {
+            const h = bootWebviewWith({ rows: [{ a: 'x' }] });
+            h.edit(0, 'a', 'y');
+            h.type(h.open(0, 'a'), 'yz');
+            assert.strictEqual(h.shortcut('z'), false, '편집 중인 input 의 기본 undo 를 막으면 안 된다');
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: 'y' }] }, '한 글자 지우려다 직전 편집이 되돌려졌다');
+            assert.ok(h.cell(0, 'a').td.classes.has('editing'));
+            // 양성 대조: 편집 중이 아니면 Ctrl+Z 가 히스토리를 되돌린다.
+            h.cell(0, 'a').editors[0].fire('keydown', { key: 'Escape' });
+            assert.strictEqual(h.shortcut('z'), true);
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: 'x' }] });
         });
 
-        /**
-         * 이 계약은 이제 **실행 기반**으로 검증한다 —
-         * `jsonEditorOpenFlow.test.ts` 의 "디스크 단계 실패 시 복구 fallback".
-         *
-         * 여기 있던 검사는 `openJsonEditorWithPath` 의 소스에서
-         * `earlyError = {` 가 4번 나오는지 세고 `baselineUnknownForWebview =
-         * true` 라는 문자열이 있는지 보는 방식이었다. 코드에 그 글자가 있는지만
-         * 볼 뿐 실제로 복구가 제안되는지는 확인하지 못한다. 진입점을 실제로
-         * 실행하는 하네스(`jsonPanelRegistry`)가 생겨 옮길 수 있게 됐다.
-         */
+        test('툴바 ↶ / ↷ 는 편집 중인 셀을 commit 하고 진행하며, invalid 면 아무것도 하지 않는다', () => {
+            const h = bootWebviewWith({ rows: [{ a: 'x', obj: { k: 1 } }] });
+            h.edit(0, 'a', 'y');
+            h.type(h.open(0, 'a'), 'w');
+            h.click('btnUndo');
+            // w 를 commit 한 뒤(y→w) 그 commit 을 되돌린다. 그냥 return 하면 데이터는
+            // 우연히 같아 보여도 셀이 편집 상태로 남고 ↶ 는 아무것도 하지 않은 것이다.
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: 'y', obj: { k: 1 } }] });
+            assert.strictEqual(h.cell(0, 'a').td.classes.has('editing'), false, '↶ 가 편집 중인 셀을 commit 하지 않았다');
+            h.click('btnUndo');
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: 'x', obj: { k: 1 } }] });
+            h.click('btnRedo');
+            h.click('btnRedo');
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: 'w', obj: { k: 1 } }] });
 
-
-        test('Keep branch parse-fail signals markBaselineUnknown (no `{}` sentinel collision)', () => {
-            // 회귀 가드: external-change *Keep* 분기에서 새 디스크 baseline 의
-            // read/parse 가 실패하면 webview 의 lastSavedSnapshot 이 *옛* baseline
-            // 으로 남아, 사용자가 undo / 수동 revert 로 그 옛 데이터에 도달할 때
-            // dirty 가 false 로 풀려 host 가 recovery 를 비우고 — 다음 save 가
-            // invalid 디스크를 silent 하게 덮어쓴다. webview 에 명시적
-            // markBaselineUnknown 을 보내 sentinel (빈 문자열 — JSON.stringify
-            // 결과와 절대 같지 않음) 로 baseline 을 잡게 한다. (이전 버전은
-            // `data: {}` 객체 sentinel 을 썼지만 사용자가 실제 빈 객체를 편집
-            // 중일 때 충돌했음 — 그 패턴은 다시 들어오면 안 된다.)
-            const keepBranch = editorSource.match(/if\s*\(\s*choice\s*!==\s*reloadLabel\s*\|\|\s*keepNewEdits\s*\)\s*\{([\s\S]*?)\n\s{12}\}/);
-            assert.ok(keepBranch, 'could not locate Keep branch body');
-            const body = keepBranch![1];
-            assert.ok(
-                /\}\s*catch\s*\([^)]*\)\s*\{[\s\S]*?postToWebview\(\s*\{\s*command:\s*'markBaselineUnknown'\s*\}/.test(body),
-                'Keep branch catch (disk read/parse fail) must postMessage `markBaselineUnknown` (not data:{}) so webview uses the empty-string sentinel and cannot collide with real `{}` user data'
-            );
-            // 옛 `data: {}` 패턴이 부활하지 않았는지 negative guard.
-            assert.ok(
-                !/postToWebview\(\s*\{\s*\n?\s*command:\s*'setSavedBaseline'\s*,\s*\n?\s*data:\s*\{\s*\}\s*\n?\s*\}/.test(body),
-                'Keep branch must not send `setSavedBaseline` with empty-object data — that sentinel collides with users editing `{}`. Use markBaselineUnknown instead.'
-            );
+            h.type(h.open(0, 'obj'), '{"k":');
+            for (const id of ['btnUndo', 'btnRedo']) {
+                h.click(id);
+                assert.deepStrictEqual(h.state().data, { rows: [{ a: 'w', obj: { k: 1 } }] }, `${id} 가 invalid 셀을 두고 진행했다`);
+            }
         });
+    });
 
-        test('webview encodes BASELINE_UNKNOWN_SENTINEL as the empty string', () => {
-            // 회귀 가드: sentinel 은 JSON.stringify 결과와 *절대* 같을 수 없는 값
-            // 이어야 한다. 빈 문자열 ('') 은 JSON.stringify 가 어떤 valid 객체에
-            // 대해서도 만들지 못하는 형태이므로 안전한 sentinel. 만일 sentinel 이
-            // 우연히 valid JSON 으로 바뀌면 (예: '{}' 또는 'null') 사용자 데이터와
-            // 충돌해 dirty=false 가 풀린다.
-            assert.ok(
-                /const\s+BASELINE_UNKNOWN_SENTINEL\s*=\s*''/.test(editorSource),
-                'webview BASELINE_UNKNOWN_SENTINEL must be the empty string — any other value risks colliding with JSON.stringify output of real user data'
-            );
-            // markBaselineUnknown 핸들러가 sentinel 을 사용하는지.
-            const handlerMatch = editorSource.match(/msg\.command\s*===\s*'markBaselineUnknown'\s*\)\s*\{([\s\S]*?)\n\s{8}\}/);
-            assert.ok(handlerMatch, 'webview must handle markBaselineUnknown message');
-            const body = handlerMatch![1];
-            assert.ok(
-                /lastSavedSnapshot\s*=\s*BASELINE_UNKNOWN_SENTINEL/.test(body),
-                'markBaselineUnknown handler must set lastSavedSnapshot to the sentinel constant'
-            );
-            assert.ok(
-                /setModified\(\s*true\s*\)/.test(body),
-                'markBaselineUnknown handler must mark dirty=true so subsequent setModified(false) transitions actually fire and host snapshot writes are not lost'
-            );
-        });
-
-        test('disk-fail fallback uses baselineUnknown flag, not `{}` data sentinel', () => {
-            // 회귀 가드: open 의 disk-fail fallback (stat / size / read / parse 실패
-            // 후 recovery 사용) 은 `savedDataForWebview = {}` 대신 `baselineUnknownForWebview = true`
-            // 플래그를 켜야 한다. webview 는 이를 받아 lastSavedSnapshot 을 빈
-            // 문자열 sentinel 로 잡아 사용자 데이터와 충돌하지 않게 dirty 유지.
-            const openPath = editorSource.match(/async function openJsonEditorWithPath\([\s\S]*?\n\}\s*\n/);
-            assert.ok(openPath, 'could not locate openJsonEditorWithPath');
-            const body = openPath![0];
-            assert.ok(
-                /baselineUnknownForWebview\s*=\s*true/.test(body),
-                'disk-fail fallback must set baselineUnknownForWebview=true (replaces the brittle `savedDataForWebview = {}` sentinel)'
-            );
-            // 옛 `savedDataForWebview = {}` 패턴이 부활하지 않았는지.
-            assert.ok(
-                !/savedDataForWebview\s*=\s*\{\s*\}/.test(body),
-                'open path must not assign empty-object to savedDataForWebview — that sentinel collides with users editing `{}`. Use baselineUnknownForWebview flag instead.'
-            );
-            // getWebviewContent 호출에 새 인수 전달 확인. (뒤에 sessionId 가
-            // 더 붙으므로 인수 목록의 마지막이라고 못 박지 않는다.)
-            assert.ok(
-                /getWebviewContent\([\s\S]*?baselineUnknownForWebview\s*[,)]/.test(body),
-                'getWebviewContent call must pass baselineUnknownForWebview as the new parameter'
-            );
-        });
-
-        test('case `reload` and watcher auto-reload both apply size guard', () => {
-            // 회귀 가드: open 경로의 10MB 한도가 reload 경로에도 적용되어야 한다.
-            // 외부에서 파일이 거대 JSON 으로 바뀐 경우 readFileSync 가 메모리를
-            // 크게 잡아먹으므로 stat 의 size 를 먼저 확인해야 한다.
-            const reloadCase = editorSource.match(/case 'reload':[\s\S]*?\n\s{16}\}/);
-            assert.ok(reloadCase, 'could not locate case reload body');
-            assert.ok(
-                /JSON_EDITOR_MAX_FILE_SIZE/.test(reloadCase![0]) &&
-                /size\s*>\s*JSON_EDITOR_MAX_FILE_SIZE/.test(reloadCase![0]),
-                'case `reload` must check sizeStat.size against JSON_EDITOR_MAX_FILE_SIZE before readFileSync'
-            );
-            // watcher auto-reload 에도 동일하게 size guard 적용.
-            const watcher = editorSource.match(/handleExternalChange\s*=\s*async[\s\S]*?\n\s{4}\};/);
-            assert.ok(watcher, 'could not locate watcher handleExternalChange');
-            assert.ok(
-                /reloadStat\.size\s*>\s*JSON_EDITOR_MAX_FILE_SIZE/.test(watcher![0]),
-                'watcher auto-reload must check reloadStat.size against JSON_EDITOR_MAX_FILE_SIZE before readFileSync'
-            );
-        });
-
-        test('watcher auto-reload catch updates mtime and marks baselineUnknown on parse fail', () => {
-            // 회귀 가드: clean editor 에서 외부 파일이 invalid JSON 으로 바뀐
-            // 경우, auto-reload 의 catch 가 단순히 경고만 띄우고 baselineMtimeMs
-            // 를 그대로 두면 (1) 이후 user 편집의 recovery 가 옛 mtime 으로
-            // stamp 되어 reopen 시 stale 로 폐기되고 (2) webview 의
-            // lastSavedSnapshot 은 옛 valid disk 데이터라 user 가 그것에 도달하면
-            // dirty=false 로 풀린다. mtime 을 갱신하고 markBaselineUnknown 으로
-            // dirty 전환해야 한다.
-            const watcher = editorSource.match(/handleExternalChange\s*=\s*async[\s\S]*?\n\s{4}\};/);
-            assert.ok(watcher, 'could not locate watcher handleExternalChange');
-            // catch 블록에서 baselineMtimeMs 갱신 + markBaselineUnknown postMessage.
-            assert.ok(
-                /catch\s*\([^)]*\)\s*\{[\s\S]*?baselineMtimeMs\s*=\s*reloadStat\.mtimeMs[\s\S]*?postToWebview\(\s*\{\s*command:\s*'markBaselineUnknown'\s*\}/.test(watcher![0]),
-                'auto-reload catch must update baselineMtimeMs and post markBaselineUnknown so the user\'s next edit lands in a recovery entry stamped with the new mtime'
-            );
-        });
-
-        test("external-change Keep branch refreshes webview's lastSavedSnapshot", () => {
-            // 회귀 가드: Keep 후 host 가 baselineMtimeMs 만 갱신하고 webview 의
-            // saved baseline 을 그대로 두면, 사용자가 undo / 수동 revert 로 옛
-            // 디스크 데이터로 돌아갈 때 dirty=false 가 되어 host 가 recovery 를
-            // 비우고 — 다음 save 가 디스크의 외부 변경을 silent 하게 덮어쓴다.
-            // Keep 분기에서 디스크를 다시 읽어 webview 에 setSavedBaseline 을
-            // 보내야 한다.
-            const reloadLabelMatch = editorSource.match(/const\s+reloadLabel\s*=\s*t\(/);
-            assert.ok(reloadLabelMatch, 'could not locate Keep/Reload modal in watcher');
-            // Keep 또는 새 입력 보호 분기 안에 fs.readFileSync(filePath)
-            // 와 setSavedBaseline postMessage 가 모두 있어야 한다.
-            const keepBranch = editorSource.match(/if\s*\(\s*choice\s*!==\s*reloadLabel\s*\|\|\s*keepNewEdits\s*\)\s*\{([\s\S]*?)\n\s{12}\}/);
-            assert.ok(keepBranch, 'could not locate Keep branch body');
-            const body = keepBranch![1];
-            assert.ok(
-                /fs\.readFileSync\(\s*filePath\s*,\s*'utf-8'\s*\)/.test(body),
-                'Keep branch must read disk content again to refresh the saved baseline'
-            );
-            assert.ok(
-                /postToWebview\(\s*\{\s*\n?\s*command:\s*'setSavedBaseline'/.test(body),
-                'Keep branch must postMessage setSavedBaseline so webview updates lastSavedSnapshot to the new disk content'
-            );
-        });
-
-        test('webview handles setSavedBaseline by updating lastSavedSnapshot and re-evaluating dirty', () => {
-            // 회귀 가드: 위의 host-side 메시지를 webview 가 정확히 처리해야 함.
-            // lastSavedSnapshot 갱신 + dirty 재계산 + dirty 분기 안에서만 snapshot
-            // 송신 (pushHistory / cancelCell 와 동일 정책 — 분기 밖 송신은
-            // setModified(false) 가 비운 recovery 를 곧바로 다시 채워 의도가 깨진다).
-            const handlerMatch = editorSource.match(/msg\.command\s*===\s*'setSavedBaseline'\s*\)\s*\{([\s\S]*?)\n\s{8}\}/);
-            assert.ok(handlerMatch, 'webview must handle setSavedBaseline message');
-            const body = handlerMatch![1];
-            assert.ok(
-                /lastSavedSnapshot\s*=\s*JSON\.stringify\(\s*msg\.data\s*\)/.test(body),
-                'setSavedBaseline handler must set lastSavedSnapshot from the new disk data'
-            );
-            // 비교 기준은 **활성 셀의 미커밋 입력까지 반영한 draft** 다.
-            // 커밋된 snapshotData() 로만 보면, 그것이 새 디스크 내용과 우연히
-            // 같을 때 clean 이 되어 화면에 입력이 남아 있는데도 host 가 recovery
-            // 를 지운다.
-            assert.ok(
-                /const\s+draft\s*=\s*activeDraftState\(\)/.test(body),
-                'setSavedBaseline handler must build the draft from the active cell before judging dirty'
-            );
-            assert.ok(
-                /const\s+dirtyNow\s*=\s*!draft\.valid\s*\|\|\s*draft\.snapshot\s*!==\s*lastSavedSnapshot/.test(body),
-                'setSavedBaseline handler must recompute dirtyNow from the draft against the new baseline'
-            );
-            assert.ok(
-                /setModified\(\s*dirtyNow\s*\)/.test(body),
-                'setSavedBaseline handler must call setModified(dirtyNow) (mirrors pushHistory policy)'
-            );
-            assert.ok(
-                /if\s*\(dirtyNow && draft\.recoveryData !== undefined\)\s*\{[\s\S]*?postMessage\(\s*\{\s*command:\s*'snapshot',\s*data:\s*draft\.recoveryData/.test(body),
-                'setSavedBaseline handler must send recoveryData (not the committed data) and only inside the dirty branch'
-            );
-        });
-
-        test('file watcher routes onDidCreate to the same handler as onDidChange', () => {
-            // 회귀 가드: atomic replace (rename(temp, target)) 또는 외부 도구의
-            // delete + create 시퀀스에서는 change 이벤트가 안 오고 create 만 온다.
-            // ignoreCreateEvents=true 거나 onDidCreate 핸들러가 없으면 stale data
-            // 를 들고 있다가 사용자가 저장하면서 외부 변경을 덮는 사고가 발생한다.
-            assert.ok(
-                /createFileSystemWatcher\([\s\S]{0,200}?false,\s*\/\/\s*ignoreCreateEvents/.test(editorSource),
-                'createFileSystemWatcher must pass false for ignoreCreateEvents so atomic replace recreations are observed'
-            );
-            // 동일 핸들러가 두 이벤트에 모두 라우팅되는지 — 둘 다 같은 함수 참조
-            // 를 받아야 분기 누락이 없다.
-            assert.ok(
-                /onDidChange\(\s*handleExternalChange\s*\)/.test(editorSource),
-                'watcher must wire onDidChange to handleExternalChange'
-            );
-            assert.ok(
-                /onDidCreate\(\s*handleExternalChange\s*\)/.test(editorSource),
-                'watcher must also wire onDidCreate to handleExternalChange — atomic replace surfaces only as create'
-            );
-        });
-
-        test('file watcher onDidDelete uses grace-period existence check', () => {
-            // 회귀 가드: atomic replace 는 delete 직후 create 가 따라온다.
-            // onDidDelete 가 즉시 경고를 띄우면 사용자가 같은 파일에 대해 두
-            // 번의 모달 (delete 경고 + create 의 reload prompt) 을 보게 된다.
-            // 짧은 grace period 후 fs.statSync 로 파일이 정말 사라졌는지 확인
-            // 하고 그때만 경고하는 패턴이 보존되어야 한다.
-            const deleteMatch = editorSource.match(/onDidDelete\(\(\) => \{([\s\S]*?)\}\);/);
-            assert.ok(deleteMatch, 'could not locate watcher onDidDelete handler');
-            const body = deleteMatch![1];
-            assert.ok(
-                /setTimeout\([\s\S]*?fs\.statSync\(\s*filePath\s*\)/.test(body),
-                'onDidDelete must schedule a delayed fs.statSync(filePath) check so atomic replace (delete + create) does not raise a misleading warning'
-            );
-        });
-
-        // buildDraftSnapshot 의 인라인 사본이 없어져, 빈 문자열 키 가드는 위 'empty-string column key is a valid JSON key' 가 실행으로 덮는다.
-
-        test('every host recovery-clearing site also clears currentLastReceivedSnapshot', () => {
-            // 회귀 가드: setRecoveryEntry(...null) 로 workspaceState 의 recovery
-            // 엔트리를 비우는 host 경로는 currentLastReceivedSnapshot 캐시도
-            // 함께 비워야 한다. 그렇지 않으면 cache 에 남은 stale snapshot 이
-            // 외부 변경 *Keep current edits* 분기에서 새 mtime 으로 recovery 에
-            // 다시 써져, cancelled / saved / reloaded 후 사용자가 mid-edit
-            // invalid (json-edit) 상태로 dirty 만 다시 켠 경로에서 의도와
-            // 정반대로 stale draft 가 reopen 시 부활한다.
-            //
-            // (offerRecoveryIfAny 의 두 setRecoveryEntry(null) 사이트는 panel
-            // 셋업 전이라 currentLastReceivedSnapshot 이 이미 undefined 이므로
-            // 검증 대상에서 제외 — discardPriorRecoveryIfAny / onDidDispose 가
-            // 그 이전에 클리어한다.)
-            type Site = { name: string; window: string | undefined };
-            const sites: Site[] = [
-                {
-                    // 앞쪽에는 pending-save 가드의 early `break;` 가 있으므로
-                    // 실제 상태 전이가 시작되는 지점부터 창을 잡는다.
-                    name: "case 'modified' (modified=false branch)",
-                    window: editorSource.match(/setCurrentDirty\(nextDirty\);[\s\S]{0,900}?break;/)?.[0],
+    /**
+     * 표의 행·셀을 바꾸는 경로 (실행).
+     *
+     * 데이터를 바꾸는 경로는 모두 히스토리에 쌓여야 Undo 로 되돌릴 수 있고,
+     * 행 인덱스를 바꾸거나 표를 다시 그리는 경로는 **먼저** 활성 셀을 commit
+     * 해야 한다 — blur 의 100ms 지연 commit 은 detach 된 td 의 isConnected 가드에
+     * 막히므로, 가드가 없으면 미커밋 입력이 사라지거나 stale 인덱스로 엉뚱한 행에
+     * 쓴다. 배열 태그 ✕ / + 의 같은 계약은 jsonEditorWebviewDraft.test.ts 가 덮는다.
+     */
+    suite('webview 표 변경 경로 (실행)', () => {
+        type Action = { name: string; data: Record<string, unknown>; run: (h: ReturnType<typeof bootWebviewWith>) => unknown; changed: unknown };
+        const actions: Action[] = [
+            {
+                name: '행 삭제 ✕',
+                data: { rows: [{ a: 'x', obj: { k: 1 } }, { a: 'second', obj: { k: 2 } }] },
+                run: h => h.dom.table.deleteButtons[1].click(),
+                changed: { rows: [{ a: 'x', obj: { k: 1 } }] },
+            },
+            {
+                name: '타입 변환 (retype)',
+                data: { rows: [{ a: 'x', obj: { k: 1 }, n: '5' }] },
+                run: h => h.cell(0, 'n').convert.retype.click(),
+                changed: { rows: [{ a: 'x', obj: { k: 1 }, n: 5 }] },
+            },
+            {
+                name: '행 추가',
+                data: { rows: [{ a: 'x', obj: { k: 1 } }] },
+                run: h => h.click('btnAddRow'),
+                changed: { rows: [{ a: 'x', obj: { k: 1 } }, { a: '', obj: '' }] },
+            },
+            {
+                name: '드래그 정렬',
+                data: { rows: [{ a: 'x', obj: { k: 1 } }, { a: 'second', obj: { k: 2 } }] },
+                run: h => {
+                    const prevented = h.dom.table.dragRows[0].fire('dragstart', { dataTransfer: {} });
+                    if (!prevented) { h.dom.table.dragRows[1].fire('drop', { clientY: 100 }); }
+                    return prevented;
                 },
-                {
-                    // 성공 분기의 끝을 `postSaveResult(true` 로 잡는다. 글자 수
-                    // 상한으로 자르면 주석이 늘 때마다 앵커가 조용히 깨진다.
-                    name: "case 'save' success branch",
-                    window: editorSource.match(/case 'save':[\s\S]*?postSaveResult\(true/)?.[0],
-                },
-                {
-                    // 수동·자동 reload는 이제 웹뷰의 실제 적용 확인 후 같은
-                    // 성공 분기에서 정리한다. 제안/거절 단계에서는 지우면 안 된다.
-                    name: "case 'loadAck' accepted branch",
-                    window: editorSource.match(/lastAcceptedReloadId\s*=\s*message\.loadId;[\s\S]*?await setRecoveryEntry\(context, filePath, null\)/)?.[0],
-                },
-            ];
-            for (const site of sites) {
-                assert.ok(site.window, `could not locate ${site.name}`);
-                assert.ok(
-                    /setRecoveryEntry\(\s*context\s*,\s*filePath\s*,\s*null\s*\)|clearRecoveryAfterClean\(\)/.test(site.window!),
-                    `${site.name} should clear the recovery entry (sanity check — if this fails, the regex anchor needs updating)`
-                );
-                assert.ok(
-                    /currentLastReceivedSnapshot\s*=\s*undefined/.test(site.window!),
-                    `${site.name} clears the recovery entry but NOT currentLastReceivedSnapshot — ` +
-                    `the leftover cache lets the watcher Keep-current-edits branch resurrect a stale ` +
-                    `draft on the next external change. Add 'currentLastReceivedSnapshot = undefined;' ` +
-                    `next to the existing setRecoveryEntry(...null) call.`
-                );
+                changed: { rows: [{ a: 'second', obj: { k: 2 } }, { a: 'x', obj: { k: 1 } }] },
+            },
+        ];
+
+        for (const action of actions) {
+            test(`${action.name}: 히스토리에 쌓여 Undo 로 되돌아간다`, () => {
+                const h = bootWebviewWith(action.data);
+                action.run(h);
+                assert.deepStrictEqual(h.state().data, action.changed);
+                assert.strictEqual(h.state().modified, true);
+                h.click('btnUndo');
+                assert.deepStrictEqual(h.state().data, action.data, `${action.name} 를 Undo 로 되돌릴 수 없다`);
+            });
+
+            test(`${action.name}: 활성 셀이 invalid 면 진행하지 않는다`, () => {
+                const h = bootWebviewWith(action.data);
+                h.type(h.open(0, 'obj'), '{"k":');
+                const result = action.run(h);
+                assert.deepStrictEqual(h.state().data, action.data, `${action.name} 가 invalid 셀을 두고 진행했다`);
+                if (action.name === '드래그 정렬') { assert.strictEqual(result, true, 'dragstart 를 취소해야 한다'); }
+            });
+
+            test(`${action.name}: 활성 셀의 미커밋 입력을 먼저 commit 한다`, () => {
+                const h = bootWebviewWith(action.data);
+                h.type(h.open(0, 'a'), 'typed');
+                action.run(h);
+                const rows = h.state().data.rows as Record<string, unknown>[];
+                assert.ok(rows.some(row => row.a === 'typed'), `${action.name} 가 활성 셀의 입력을 버렸다: ${JSON.stringify(rows)}`);
+            });
+        }
+
+        test('결과가 같은 데이터인 변경은 dirty 를 켰다 끄지 않는다', () => {
+            // 핸들러가 setModified(true) 를 직접 부르면 같은 데이터로 끝나는 변경에서
+            // modified=true → false 가 연달아 나간다. dirty 판정은 pushHistory 한
+            // 곳에서만 한다.
+            const same = bootWebviewWith({ rows: [{ a: 'x' }, { a: 'x' }] });
+            same.dom.table.dragRows[0].fire('dragstart', { dataTransfer: {} });
+            same.dom.table.dragRows[1].fire('drop', { clientY: 100 });
+            assert.deepStrictEqual(same.modifiedValues(), []);
+
+            const join = bootWebviewWith({ rows: [{ a: 'abc' }] });
+            join.cell(0, 'a').convert.join.click();
+            assert.deepStrictEqual(join.state().data, { rows: [{ a: 'abc' }] });
+            assert.deepStrictEqual(join.modifiedValues(), []);
+        });
+
+        test('탭 전환은 활성 셀을 commit 한 뒤 시트를 바꾸고, invalid 면 머문다', () => {
+            const h = bootWebviewWith({ first: [{ a: 'x', obj: { k: 1 } }], second: [{ b: 'y' }] });
+            const tabs = () => h.dom.getElementById('tabs').children;
+            assert.strictEqual(tabs().length, 2);
+            h.type(h.open(0, 'obj'), '{"k":');
+            tabs()[1].click();
+            assert.strictEqual(h.state().activeIdx, 0, 'invalid 셀을 두고 시트를 바꾸면 입력이 사라진다');
+
+            h.type(h.cell(0, 'obj').editors[0], '{"k":1}');
+            h.type(h.open(0, 'a'), 'typed');
+            tabs()[1].click();
+            assert.strictEqual(h.state().activeIdx, 1);
+            assert.deepStrictEqual(h.state().data.first, [{ a: 'typed', obj: { k: 1 } }]);
+        });
+
+        test('다시 불러오기는 활성 셀을 commit 한 뒤 요청하고, invalid 면 요청하지 않는다', () => {
+            const h = bootWebviewWith({ rows: [{ a: 'x', obj: { k: 1 } }] });
+            h.type(h.open(0, 'obj'), '{"k":');
+            h.click('btnReload');
+            assert.deepStrictEqual(h.commands('reload'), []);
+
+            h.type(h.cell(0, 'obj').editors[0], '{"k":1}');
+            h.type(h.open(0, 'a'), 'typed');
+            h.clearPosted();
+            h.click('btnReload');
+            assert.deepStrictEqual(h.state().data, { rows: [{ a: 'typed', obj: { k: 1 } }] });
+            // commit 한 데이터가 reload 요청보다 먼저 host 로 가야 폐기 확인이 이 입력을 본다.
+            assert.deepStrictEqual(h.posted.map(m => m.command), ['snapshot', 'reload']);
+            assert.deepStrictEqual(h.commands('snapshot')[0].data, { rows: [{ a: 'typed', obj: { k: 1 } }] });
+        });
+
+        for (const kind of ['input', 'textarea'] as const) {
+            test(`${kind} blur 의 지연 commit 은 떨어져 나간 셀에 쓰지 않는다`, () => {
+                const col = kind === 'input' ? 'a' : 'note';
+                const h = bootWebviewWith({ rows: [{ a: 'x', note: 'l1\nl2' }] });
+                const editor = h.open(0, col);
+                h.type(editor, 'typed');
+                editor.fire('blur');
+                assert.strictEqual(h.pendingTimers(), 1, 'blur 가 지연 commit 을 걸지 않았다');
+                h.cell(0, col).td.isConnected = false;
+                h.flushTimers();
+                assert.deepStrictEqual(h.state().data, { rows: [{ a: 'x', note: 'l1\nl2' }] });
+
+                // 양성 대조: 붙어 있으면 같은 blur 가 commit 한다.
+                h.cell(0, col).td.isConnected = true;
+                editor.fire('blur');
+                h.flushTimers();
+                assert.strictEqual((h.state().data.rows as Record<string, unknown>[])[0][col], 'typed');
+            });
+        }
+
+        test('배열 태그 ✕ / + 는 고치던 항목 값을 먼저 데이터에 반영한다', () => {
+            const add = bootWebviewWith({ rows: [{ tags: [1, 2] }] });
+            add.type(add.open(0, 'tags'), '10');
+            add.cell(0, 'tags').addButton!.click();
+            assert.deepStrictEqual(add.state().data, { rows: [{ tags: [10, 2, ''] }] });
+
+            const remove = bootWebviewWith({ rows: [{ tags: [1, 2] }] });
+            remove.type(remove.open(0, 'tags'), '10');
+            remove.cell(0, 'tags').removeButtons[1].click();
+            assert.deepStrictEqual(remove.state().data, { rows: [{ tags: [10] }] });
+        });
+    });
+
+    /** 미커밋 입력의 draft 송신 (실행). */
+    suite('webview 미커밋 입력 draft (실행)', () => {
+        test('셀 입력은 keystroke 마다 draft 를 보내고, 되돌리면 dirty 를 내린다', () => {
+            for (const [col, value] of [['a', 'typed'], ['note', 'm1\nm2']] as const) {
+                const h = bootWebviewWith({ rows: [{ a: 'x', note: 'l1\nl2' }] });
+                const editor = h.open(0, col);
+                h.type(editor, value);
+                assert.deepStrictEqual(h.modifiedValues(), [true], `${col}: snapshot 앞에 dirty 를 먼저 알려야 한다`);
+                const expected = { rows: [{ a: 'x', note: 'l1\nl2', [col]: value }] };
+                assert.deepStrictEqual(h.commands('snapshot').map(m => m.data), [expected]);
+                assert.deepStrictEqual(h.state().lastRecoverableDraft, expected);
+                h.clearPosted();
+                h.type(editor, col === 'a' ? 'x' : 'l1\nl2');
+                assert.deepStrictEqual(h.modifiedValues(), [false], `${col}: baseline 으로 돌아오면 host 가 recovery 를 비우게 해야 한다`);
+                assert.strictEqual(h.state().lastRecoverableDraft, undefined, '되돌린 값이 복구로 부활하면 안 된다');
             }
         });
 
-        test('resetHistoryToCurrent uses savedSnapshot baseline when present', () => {
-            // 회귀 가드: 복구 데이터로 boot한 webview는 디스크 데이터를 saved
-            // baseline으로 잡아야 modified 표시가 켜지고 undo 비교가 정확하다.
-            const resetMatch = editorSource.match(/function resetHistoryToCurrent\(\) \{([\s\S]*?)\n    \}/);
-            assert.ok(resetMatch, 'could not locate resetHistoryToCurrent body');
-            const body = resetMatch![1];
-            assert.ok(
-                /lastSavedSnapshot\s*=\s*savedSnapshot\s*!==\s*undefined\s*\?\s*savedSnapshot/.test(body),
-                'resetHistoryToCurrent must seed lastSavedSnapshot from savedSnapshot when defined'
-            );
-            assert.ok(
-                /setModified\s*\(\s*dirtyNow\s*\)/.test(body),
-                'resetHistoryToCurrent must call setModified with the dirtyNow comparison'
-            );
+        test('표현할 수 없는 입력은 dirty 를 켜고 직전 valid draft 를 지킨다', () => {
+            const h = bootWebviewWith({ rows: [{ obj: { k: 1 } }] });
+            const editor = h.open(0, 'obj');
+            h.type(editor, '{"k":2}');
+            h.type(editor, '{"k":2');
+            assert.strictEqual(h.state().modified, true);
+            assert.deepStrictEqual(h.state().lastRecoverableDraft, { rows: [{ obj: { k: 2 } }] });
+
+            // 처음부터 invalid 여도 dirty 는 켠다 — 외부 변경 자동 재로드가 입력을 버리지 않도록.
+            const fresh = bootWebviewWith({ rows: [{ obj: { k: 1 } }] });
+            fresh.type(fresh.open(0, 'obj'), '{');
+            assert.deepStrictEqual(fresh.modifiedValues(), [true]);
+            assert.deepStrictEqual(fresh.commands('snapshot'), []);
+        });
+
+        test('표를 다시 그리면 마지막 valid draft 캐시가 풀린다 (빈 시트로 바뀌는 경우 포함)', () => {
+            // 캐시를 남겨 두면 다른 셀의 invalid 입력에 옛 draft 가 recovery 로 나간다.
+            const cancel = bootWebviewWith({ rows: [{ obj: { k: 1 } }] });
+            const editor = cancel.open(0, 'obj');
+            cancel.type(editor, '{"k":2}');
+            assert.notStrictEqual(cancel.state().lastRecoverableDraft, undefined);
+            editor.fire('keydown', { key: 'Escape' });
+            assert.strictEqual(cancel.state().lastRecoverableDraft, undefined);
+
+            // 행이 하나도 없는 시트는 renderTable 이 일찍 빠진다. 그 경로에서도 풀려야 한다.
+            const emptied = bootWebviewWith({ rows: [{ obj: { k: 1 } }] });
+            emptied.type(emptied.open(0, 'obj'), '{"k":2}');
+            const rendersBefore = emptied.dom.renders;
+            emptied.send({ command: 'loadData', data: { rows: [] }, revision: emptied.state().editRevision, loadId: 1 });
+            assert.ok(emptied.dom.renders > rendersBefore, '재로드가 표를 다시 그리지 않았다');
+            assert.strictEqual(emptied.state().lastRecoverableDraft, undefined, '빈 시트로 바뀐 뒤에도 옛 draft 가 남았다');
         });
     });
 
@@ -2094,7 +2286,7 @@ suite('JsonEditorUtils Test Suite', () => {
      * makeRecoveryStore는 jsonEditor.ts host가 사용하는 실제 직렬화 store와
      * 같은 코드를 단위테스트가 in-memory state로 직접 검증할 수 있게 한다.
      * 통합 시나리오(debounce, dispose flush, external Keep, blur timeout 등)는
-     * source regex 회귀 가드로 보완한다.
+     * 아래 'host: recovery & watcher contract (실행)' 과 webview 실행 스위트가 덮는다.
      */
     suite('makeRecoveryStore', () => {
         function makeMemState(): { state: MinimalWorkspaceState; updates: Array<{ key: string; valueJson: string }>; gateUpdate?: (resolve: () => void) => void } {
@@ -2301,472 +2493,446 @@ suite('JsonEditorUtils Test Suite', () => {
         });
     });
 
-    suite('host: recovery & watcher contract', () => {
-        const srcDir = path.resolve(__dirname, '..', '..', 'src');
-        const editorSource = readSourceForRegex(path.join(srcDir, 'jsonEditor.ts'));
+    /**
+     * 호스트의 복구·외부 변경 계약 — **실제 진입점(`openJsonEditorFile`)을 실행한다.**
+     *
+     * 예전에는 `openJsonEditorWithPath` 의 소스를 정규식으로 잘라 "이 대입문이
+     * 있는가" 를 봤다. 여기서는 가짜 패널·감시기·workspaceState 를 꽂고 webview
+     * 메시지·파일 변경 이벤트를 보내, 디스크와 복구 저장소에 남는 결과를 본다.
+     */
+    suite('host: recovery & watcher contract (실행)', function () {
+        this.timeout(20000);
 
-        test('panel dispose flushes pending snapshot before reset', () => {
-            // 회귀 가드: P1-1. dispose 핸들러가 currentFlushPendingSnapshot을
-            // 호출한 뒤에 모듈-레벨 상태를 리셋해야 debounce 창 안에 닫힌
-            // 변경이 살아남는다.
-            const disposeMatch = editorSource.match(/onDidDispose\(\s*\(\s*\)\s*=>\s*\{([\s\S]*?)\}\s*\)\s*;\s*\n/);
-            assert.ok(disposeMatch, 'could not locate onDidDispose body');
-            const body = disposeMatch![1];
-            const flushIdx = body.indexOf('currentFlushPendingSnapshot');
-            const clearIdx = body.indexOf('clearSnapshotTimer');
-            assert.ok(flushIdx >= 0, 'dispose handler must invoke currentFlushPendingSnapshot');
-            assert.ok(clearIdx >= 0, 'dispose handler still calls clearSnapshotTimer at the end');
-            assert.ok(flushIdx < clearIdx, 'flush must run BEFORE clearSnapshotTimer (which discards pending)');
+        let tempDir: string;
+        const originals: Record<string, unknown> = {};
+        const warnings: string[] = [];
+        const errors: string[] = [];
+        const infoPrompts: string[] = [];
+        /** 경고 알림에 누를 버튼을 고른다. 버튼 목록을 받는다. */
+        let answerWarning: (message: string, buttons: string[]) => string | undefined | Promise<string | undefined>;
+        let answerInfo: (buttons: string[]) => string | undefined;
+        let watcher: {
+            args: unknown[];
+            change?: (uri: vscode.Uri) => Promise<void>;
+            create?: (uri: vscode.Uri) => Promise<void>;
+            remove?: () => void;
+        };
+
+        const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
+        const buttonsOf = (rest: unknown[]) => rest.filter((r): r is string => typeof r === 'string');
+
+        setup(() => {
+            tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'taskhub-json-contract-'));
+            jsonPanelRegistry.clear();
+            warnings.length = 0;
+            errors.length = 0;
+            infoPrompts.length = 0;
+            answerWarning = () => undefined;
+            answerInfo = () => undefined;
+            watcher = { args: [] };
+            const win = vscode.window as any;
+            const ws = vscode.workspace as any;
+            originals.createWebviewPanel = win.createWebviewPanel;
+            originals.showWarningMessage = win.showWarningMessage;
+            originals.showErrorMessage = win.showErrorMessage;
+            originals.showInformationMessage = win.showInformationMessage;
+            originals.createFileSystemWatcher = ws.createFileSystemWatcher;
+            win.showWarningMessage = async (message: string, ...rest: unknown[]) => {
+                warnings.push(message);
+                return answerWarning(message, buttonsOf(rest));
+            };
+            win.showErrorMessage = async (message: string) => { errors.push(message); return undefined; };
+            win.showInformationMessage = async (message: string, ...rest: unknown[]) => {
+                const buttons = buttonsOf(rest);
+                if (buttons.length > 0) { infoPrompts.push(message); }
+                return answerInfo(buttons);
+            };
+            ws.createFileSystemWatcher = (...args: unknown[]) => {
+                watcher.args = args;
+                return {
+                    onDidChange(cb: (uri: vscode.Uri) => Promise<void>) { watcher.change = cb; return { dispose() {} }; },
+                    onDidCreate(cb: (uri: vscode.Uri) => Promise<void>) { watcher.create = cb; return { dispose() {} }; },
+                    onDidDelete(cb: () => void) { watcher.remove = cb; return { dispose() {} }; },
+                    dispose() {},
+                };
+            };
         });
 
-        test('external-change Keep branch updates baselineMtimeMs and writes recovery immediately', () => {
-            // 회귀 가드: P2-3. 사용자가 Keep을 골랐을 때 baselineMtimeMs가
-            // 새 외부 mtime으로 갱신되지 않으면 reopen 시 shouldOfferRecovery가
-            // stale로 폐기해 사용자의 명시적 Keep이 무시된다.
-            const keepBranch = editorSource.match(/if\s*\(\s*choice\s*!==\s*reloadLabel\s*\|\|\s*keepNewEdits\s*\)\s*\{([\s\S]*?)return;\s*\n\s*\}\s*\n\s*automaticReload\s*=\s*false;/);
-            assert.ok(keepBranch, 'could not locate the external-change Keep branch');
-            const body = keepBranch![1];
-            assert.ok(/baselineMtimeMs\s*=\s*postPromptStat\.mtimeMs/.test(body),
-                'Keep branch must update baselineMtimeMs from a fresh post-prompt stat');
-            assert.ok(/baselineFileSize\s*=\s*postPromptStat\.size/.test(body),
-                'Keep branch must update baselineFileSize from the same post-prompt stat');
-            assert.ok(/writeSnapshotEntry\(\s*currentLastReceivedSnapshot/.test(body),
-                'Keep branch must immediately write the latest received snapshot to recovery so close-without-edit is preserved');
+        teardown(() => {
+            jsonPanelRegistry.clear();
+            const win = vscode.window as any;
+            win.createWebviewPanel = originals.createWebviewPanel;
+            win.showWarningMessage = originals.showWarningMessage;
+            win.showErrorMessage = originals.showErrorMessage;
+            win.showInformationMessage = originals.showInformationMessage;
+            (vscode.workspace as any).createFileSystemWatcher = originals.createFileSystemWatcher;
+            try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* best effort */ }
         });
 
-        test('external-change Keep branch re-stats AFTER prompt to defeat in-prompt mtime races', () => {
-            // 회귀 가드: prompt 가 떠 있는 동안 파일이 한 번 더 외부에서 변경되면,
-            // 콜백 시작에서 잡은 changedStat.mtime 은 stale 이다. 응답 직후 fresh
-            // stat 을 다시 잡지 않으면 baseline/recovery 가 옛 mtime 으로 stamp 돼
-            // reopen 에서 stale 로 폐기, 사용자의 명시적 Keep 이 무시된다.
-            const keepBranch = editorSource.match(/if\s*\(\s*choice\s*!==\s*reloadLabel\s*\|\|\s*keepNewEdits\s*\)\s*\{([\s\S]*?)return;\s*\n\s*\}\s*\n\s*automaticReload\s*=\s*false;/);
-            assert.ok(keepBranch, 'could not locate the external-change Keep branch');
-            const body = keepBranch![1];
-            // showWarningMessage(prompt) 의 await 이 끝난 뒤(=Keep 분기 진입 후)에
-            // statSync 호출이 와야 한다. 분기 안 어딘가에서 fs.statSync 가 호출되는지.
-            assert.ok(/fs\.statSync\(\s*filePath\s*\)/.test(body),
-                'Keep branch must re-stat the file AFTER the prompt response');
-            // 그 결과로 baseline 을 갱신해야지, prompt 직전 changedStat 으로
-            // baselineMtimeMs 를 채우면 race 가 닫히지 않는다.
-            assert.ok(!/baselineMtimeMs\s*=\s*changedStat\.mtimeMs/.test(body),
-                'Keep branch must not assign baselineMtimeMs from the pre-prompt changedStat');
+        function installPanel() {
+            const posted: any[] = [];
+            let handler: ((message: unknown) => unknown) | undefined;
+            let disposeHandler: (() => unknown) | undefined;
+            let html = '';
+            const panel = {
+                title: '',
+                webview: {
+                    get html() { return html; },
+                    set html(value: string) { html = value; },
+                    postMessage: (message: unknown) => { posted.push(message); return Promise.resolve(true); },
+                    onDidReceiveMessage: (cb: (message: unknown) => unknown) => { handler = cb; return { dispose() { handler = undefined; } }; },
+                    asWebviewUri: (uri: vscode.Uri) => uri,
+                    cspSource: 'vscode-webview:',
+                },
+                reveal: () => { /* no-op */ },
+                onDidDispose: (cb: () => unknown) => { disposeHandler = cb; return { dispose() {} }; },
+                onDidChangeViewState: () => ({ dispose() {} }),
+                dispose: () => { /* no-op */ },
+            };
+            (vscode.window as any).createWebviewPanel = () => panel;
+            const session = () => Number(html.match(/const SESSION_ID = (\d+);/)![1]);
+            return {
+                posted,
+                html: () => html,
+                commands: (command: string) => posted.filter(m => m.command === command),
+                async send(message: Record<string, unknown>) {
+                    assert.ok(handler, '호스트가 onDidReceiveMessage 를 등록하지 않았다');
+                    await handler!({ session: session(), ...message });
+                },
+                dispose() {
+                    assert.ok(disposeHandler, '호스트가 onDidDispose 를 등록하지 않았다');
+                    disposeHandler!();
+                },
+            };
+        }
+
+        function makeContext(seed?: Record<string, unknown>, beforeUpdate?: () => Promise<void>): vscode.ExtensionContext {
+            const store = new Map<string, unknown>(Object.entries(seed ?? {}));
+            const memento = {
+                get: (k: string, d?: unknown) => (store.has(k) ? store.get(k) : d),
+                update: async (k: string, v: unknown) => {
+                    if (beforeUpdate) { await beforeUpdate(); }
+                    store.set(k, v);
+                },
+                keys: () => Array.from(store.keys()),
+                setKeysForSync: () => { /* no-op */ },
+            };
+            return {
+                extensionPath: tempDir,
+                extensionUri: vscode.Uri.file(tempDir),
+                subscriptions: [],
+                workspaceState: memento,
+                globalState: memento,
+                extensionMode: vscode.ExtensionMode.Test,
+                extension: { packageJSON: { version: '0.0.0-json-contract-test' } },
+            } as unknown as vscode.ExtensionContext;
+        }
+
+        const recoveryOf = (ctx: vscode.ExtensionContext, filePath: string): any =>
+            ctx.workspaceState.get<Record<string, unknown>>(RECOVERY_STATE_KEY, {})?.[filePath];
+
+        function writeJsonFile(name: string, data: unknown): string {
+            const filePath = path.join(tempDir, name);
+            fs.writeFileSync(filePath, JSON.stringify(data));
+            return filePath;
+        }
+
+        /** 열고, webview 가 편집을 알린 상태(dirty + 마지막 snapshot)를 만든다. */
+        async function openDirty(name: string, initial: unknown, snapshot: unknown, ctx = makeContext()) {
+            const panel = installPanel();
+            const filePath = writeJsonFile(name, initial);
+            await openJsonEditorFile(ctx, filePath);
+            await panel.send({ command: 'modified', value: true });
+            await panel.send({ command: 'snapshot', data: snapshot });
+            return { panel, filePath, ctx };
+        }
+
+        const keepAnswer = (message: string, buttons: string[]) => (buttons.length === 2 ? buttons[1] : undefined);
+
+        test('패널을 닫으면 디바운스 중인 snapshot 을 크기·mtime 과 함께 복구본으로 남긴다', async () => {
+            const { panel, filePath, ctx } = await openDirty('dispose.json', { rows: [{ a: 1 }] }, { rows: [{ a: 2 }] });
+            const stat = fs.statSync(filePath);
+            panel.dispose(); // 300ms 디바운스 창 안
+            await tick(20);
+            const entry = recoveryOf(ctx, filePath);
+            assert.ok(entry, '닫는 순간의 미저장 편집이 사라졌다');
+            assert.deepStrictEqual(entry.data, { rows: [{ a: 2 }] });
+            assert.strictEqual(entry.fileMtimeMs, stat.mtimeMs);
+            assert.strictEqual(entry.fileSize, stat.size, 'mtime 보존형 외부 변경을 잡으려면 크기도 함께 남겨야 한다');
         });
 
-        test('manual Reload failure path updates baseline + flips webview to baseline-unknown', () => {
-            // 회귀 가드: 사용자가 *다시 읽기* 를 눌렀는데 size 초과 / read 실패 /
-            // parse 실패 로 reload 가 무산되면, 현재 webview 데이터는 옛 디스크 기준
-            // 인데 새 디스크 mtime 과 동기화되지 않는다. 그 상태에서 사용자가 계속
-            // 편집하고 닫으면 recovery 가 옛 mtime 으로 stamp 되어 reopen 시 stale 로
-            // 버려진다. watcher 의 auto-reload 실패 경로와 동일한 처치 — baseline
-            // 갱신 + markBaselineUnknown — 이 manual Reload 에도 와야 한다.
-            //
-            // editorSource 전체에서 헬퍼 정의를 직접 찾는다 — case 'reload' 블록의
-            // 첫 break 가 confirmDiscardIfDirty 의 early-return 이라 case 블록 자체를
-            // slice 하면 helper 정의가 잘려나간다.
-            const helper = editorSource.match(/const\s+handleReloadFailure\s*=\s*\(([^)]*)\)\s*=>\s*\{([\s\S]*?)\n[ \t]+\};/);
-            assert.ok(helper, 'reload case must define handleReloadFailure helper');
-            const helperBody = helper![2];
-            assert.ok(/baselineMtimeMs\s*=\s*statForBaseline\.mtimeMs/.test(helperBody),
-                'handleReloadFailure must update baselineMtimeMs from a stat snapshot');
-            assert.ok(/baselineFileSize\s*=\s*statForBaseline\.size/.test(helperBody),
-                'handleReloadFailure must update baselineFileSize from the same stat snapshot');
-            assert.ok(/setCurrentDirty\(\s*true\s*\)/.test(helperBody),
-                'handleReloadFailure must flip currentIsDirty to true');
-            assert.ok(/markBaselineUnknown/.test(helperBody),
-                'handleReloadFailure must send markBaselineUnknown to the webview');
-            // size-exceeded 와 catch 블록 양쪽에서 호출돼야 한다. `const handleReloadFailure
-            // =` 정의는 `handleReloadFailure(` 패턴과 안 겹치므로 호출만 카운트된다.
-            const calls = editorSource.match(/handleReloadFailure\s*\(/g) || [];
-            assert.ok(
-                calls.length >= 2,
-                'handleReloadFailure must be invoked from both the size-exceeded path and the catch block (expected >= 2 calls, got ' + calls.length + ')'
-            );
+        test('외부 변경에 "현재 편집 유지"를 고르면 안내 뒤의 디스크 기준으로 baseline 과 복구본을 바로 갱신한다', async () => {
+            const { panel, filePath, ctx } = await openDirty('keep.json', { rows: [{ a: 1 }] }, { rows: [{ a: 2 }] });
+            const final = { rows: [{ a: 'changed again while the prompt was open' }] };
+            answerWarning = (message, buttons) => {
+                // 안내가 떠 있는 동안 파일이 한 번 더 바뀐다.
+                fs.writeFileSync(filePath, JSON.stringify(final));
+                return keepAnswer(message, buttons);
+            };
+            fs.writeFileSync(filePath, JSON.stringify({ rows: [{ a: 10 }] }));
+            await watcher.change!(vscode.Uri.file(filePath));
+
+            assert.deepStrictEqual(panel.commands('setSavedBaseline').map(m => m.data), [final],
+                'webview 의 baseline 을 안내 뒤의 디스크 내용으로 바꿔야 한다');
+            const stat = fs.statSync(filePath);
+            const entry = recoveryOf(ctx, filePath);
+            assert.ok(entry, '"유지" 직후 닫아도 편집이 남도록 복구본을 즉시 써야 한다');
+            assert.deepStrictEqual(entry.data, { rows: [{ a: 2 }] });
+            assert.strictEqual(entry.fileMtimeMs, stat.mtimeMs, '안내 전 stat 으로 찍으면 다시 열 때 stale 로 버려진다');
+            assert.strictEqual(entry.fileSize, stat.size);
         });
 
-        test('module declares currentLastWriteSize paired with currentLastWriteMtime', () => {
-            // 회귀 가드: paired 변수가 사라지면 위 suppression 검사가 매번
-            // undefined 와 비교돼 사실상 mtime-only 로 회귀한다.
-            assert.ok(
-                /let\s+currentLastWriteSize\s*:\s*number\s*\|\s*undefined\s*;/.test(editorSource),
-                'module must declare currentLastWriteSize: number | undefined'
-            );
-            // currentLastWriteMtime = ... 를 갱신하는 모든 사이트는
-            // currentLastWriteSize 도 함께 갱신해야 한다 — 호출 횟수 동일.
-            // (lookahead 로 `===`, `==`, `=>` 비교/화살표 토큰을 제외해 진짜
-            // 할당만 카운트.)
-            const mtimeWrites = editorSource.match(/currentLastWriteMtime\s*=(?![=>])/g) || [];
-            const sizeWrites = editorSource.match(/currentLastWriteSize\s*=(?![=>])/g) || [];
-            assert.strictEqual(
-                sizeWrites.length, mtimeWrites.length,
-                `currentLastWriteMtime assignments (${mtimeWrites.length}) must be matched 1:1 by currentLastWriteSize assignments (${sizeWrites.length})`
-            );
+        test('"현재 편집 유지"는 편집본의 루트 배열 형태를 디스크 모양으로 덮지 않는다', async () => {
+            const { panel, filePath } = await openDirty('root.json', [{ a: 1 }], { _rootArray: [{ a: 2 }] });
+            answerWarning = keepAnswer;
+            fs.writeFileSync(filePath, JSON.stringify({ rows: [] }));
+            await watcher.change!(vscode.Uri.file(filePath));
+            // 외부 변경을 덮어쓰겠느냐는 확인에 동의한다.
+            answerWarning = (_message, buttons) => buttons[0];
+            await panel.send({ command: 'save', data: { _rootArray: [{ a: 3 }] }, seq: 1 });
+            assert.deepStrictEqual(JSON.parse(fs.readFileSync(filePath, 'utf8')), [{ a: 3 }],
+                '편집본은 배열인데 객체({"_rootArray": …})로 저장됐다');
         });
 
-        test('writeSnapshotEntry stamps both fileMtimeMs and fileSize', () => {
-            // 회귀 가드: size fingerprint 가 빠지면 mtime 보존형 외부 변경
-            // (예: `touch -r`) 을 reopen 에서 잡지 못해 사용자가 보지 않은
-            // 변경 위에 stale 복구가 덮인다.
-            const writer = editorSource.match(/const\s+writeSnapshotEntry\s*=\s*(?:async\s*)?\([^)]*\)\s*:\s*Promise<void>\s*=>\s*\{([\s\S]*?)\n\s{4}\};/);
-            assert.ok(writer, 'could not locate writeSnapshotEntry');
-            const body = writer![1];
-            assert.ok(/fileMtimeMs\s*:\s*baselineMtimeMs/.test(body),
-                'writeSnapshotEntry must record baselineMtimeMs');
-            assert.ok(/fileSize\s*:\s*baselineFileSize/.test(body),
-                'writeSnapshotEntry must also record baselineFileSize as a secondary fingerprint');
+        test('"현재 편집 유지" 뒤 새 디스크를 읽지 못하면 baseline 을 unknown 으로 돌린다', async () => {
+            const { panel, filePath } = await openDirty('keep-broken.json', { rows: [{ a: 1 }] }, { rows: [{ a: 2 }] });
+            answerWarning = keepAnswer;
+            fs.writeFileSync(filePath, '{ "rows": [');
+            await watcher.change!(vscode.Uri.file(filePath));
+            assert.strictEqual(panel.commands('markBaselineUnknown').length, 1);
+            assert.deepStrictEqual(panel.commands('setSavedBaseline'), [], '빈 객체 sentinel 은 실제 {} 편집과 충돌한다');
         });
 
-        test('confirmDiscardIfDirty success path clears prior recovery state', () => {
-            // 회귀 가드: P2-1. 사용자가 *변경사항 버리기* 를 골랐는데도
-            // discardPriorRecoveryIfAny()를 호출하지 않으면, 다음 reopen에서
-            // 방금 버린 변경이 *복구 프롬프트*로 되살아난다. opener의 두
-            // confirmDiscardIfDirty 분기 모두에서 호출되어야 한다.
-            const opener = editorSource.match(/async function openJsonEditorWithPath[\s\S]*?\n\}\s*\n/);
-            assert.ok(opener, 'could not locate openJsonEditorWithPath');
-            const body = opener![0];
-            // 두 분기(다른 파일 / 같은 파일 dirty reopen) 양쪽 모두에서 호출 확인.
-            const calls = body.match(/discardPriorRecoveryIfAny\(\s*context\s*,\s*currentFilePath\s*\)/g) || [];
-            assert.ok(
-                calls.length >= 2,
-                'opener must call discardPriorRecoveryIfAny in both confirmDiscardIfDirty branches (expected >= 2 calls, got ' + calls.length + ')'
-            );
-            // helper 자체가 pending snapshot/lastReceived도 함께 정리하는지.
-            const helper = editorSource.match(/async function discardPriorRecoveryIfAny[\s\S]*?\n\}\s*\n/);
-            assert.ok(helper, 'could not locate discardPriorRecoveryIfAny');
-            const helperBody = helper![0];
-            assert.ok(/currentPendingSnapshot\s*=\s*undefined/.test(helperBody),
-                'discardPriorRecoveryIfAny must clear currentPendingSnapshot');
-            assert.ok(/currentLastReceivedSnapshot\s*=\s*undefined/.test(helperBody),
-                'discardPriorRecoveryIfAny must clear currentLastReceivedSnapshot');
-            assert.ok(/setRecoveryEntry\(\s*context\s*,\s*filePath\s*,\s*null\s*\)/.test(helperBody),
-                'discardPriorRecoveryIfAny must clear the workspaceState entry');
+        test('clean 상태의 자동 다시 읽기가 실패하면 dirty·baseline unknown 으로 돌리고 새 mtime 으로 복구본을 찍는다', async () => {
+            const panel = installPanel();
+            const ctx = makeContext();
+            const filePath = writeJsonFile('auto-broken.json', { rows: [{ a: 1 }] });
+            await openJsonEditorFile(ctx, filePath);
+            fs.writeFileSync(filePath, '{ "rows": [ { "a": ');
+            await watcher.change!(vscode.Uri.file(filePath));
+            assert.strictEqual(panel.commands('markBaselineUnknown').length, 1);
+            assert.strictEqual(jsonPanelRegistry.isDirty(), true);
+
+            await panel.send({ command: 'snapshot', data: { rows: [{ a: 2 }] } });
+            panel.dispose();
+            await tick(20);
+            const stat = fs.statSync(filePath);
+            assert.strictEqual(recoveryOf(ctx, filePath)?.fileMtimeMs, stat.mtimeMs);
+            assert.strictEqual(recoveryOf(ctx, filePath)?.fileSize, stat.size);
         });
 
-        test('setRecoveryEntry routes through the serialized RecoveryStore', () => {
-            // 회귀 가드: 직접 workspaceState.update 를 호출하면 race lock 을
-            // 우회해 save vs in-flight snapshot 사이의 read-modify-write race 가
-            // 다시 열린다.
-            assert.ok(
-                /makeRecoveryStore\(\s*context\.workspaceState\s*,\s*RECOVERY_STATE_KEY\s*\)/.test(editorSource),
-                'host must construct the recovery store via makeRecoveryStore so updates are serialized'
-            );
-            assert.ok(
-                /function setRecoveryEntry[\s\S]*?getRecoveryStore\(\s*context\s*\)\.set\(/.test(editorSource),
-                'setRecoveryEntry must delegate to RecoveryStore.set'
-            );
+        test('다시 읽기 요청이 실패하면 dirty·baseline unknown 으로 돌리고 새 mtime 으로 복구본을 찍는다', async () => {
+            const panel = installPanel();
+            const ctx = makeContext();
+            const filePath = writeJsonFile('reload-broken.json', { rows: [{ a: 1 }] });
+            await openJsonEditorFile(ctx, filePath);
+            fs.writeFileSync(filePath, '{ "rows": [ { "a": ');
+            await panel.send({ command: 'reload' });
+            assert.strictEqual(panel.commands('markBaselineUnknown').length, 1);
+            assert.deepStrictEqual(panel.commands('loadData'), []);
+            assert.strictEqual(jsonPanelRegistry.isDirty(), true);
+            assert.strictEqual(errors.length, 1);
+
+            await panel.send({ command: 'snapshot', data: { rows: [{ a: 2 }] } });
+            panel.dispose();
+            await tick(20);
+            const stat = fs.statSync(filePath);
+            assert.strictEqual(recoveryOf(ctx, filePath)?.fileMtimeMs, stat.mtimeMs);
+            assert.strictEqual(recoveryOf(ctx, filePath)?.fileSize, stat.size);
         });
 
-        test('openJsonEditorFromUri normalizes the menu argument through coerceToUri', () => {
-            // 회귀 가드: taskhub.openJsonEditorFromUri 는 explorer/editor/scm 메뉴에
-            // 노출돼 있어 VS Code 가 `Uri` 외에 `SourceControlResourceState`
-            // (`{ resourceUri: Uri }`) 형태도 넘긴다. 첫 인자를 그대로 `Uri` 로
-            // 취급하면 SCM 메뉴에서 `uri.fsPath` 가 undefined → openJsonEditorWithPath
-            // 의 `filePath.split(...)` 에서 터진다. previewOpener 의 coerceToUri 로
-            // 정규화해야 한다.
-            assert.ok(
-                /import\s*\{[^}]*\bcoerceToUri\b[^}]*\}\s*from\s*['"]\.\/previewOpener['"]/.test(editorSource),
-                'jsonEditor.ts must import coerceToUri from ./previewOpener'
-            );
-            const fnMatch = editorSource.match(/export async function openJsonEditorFromUri\([\s\S]*?\n\}/);
-            assert.ok(fnMatch, 'could not locate openJsonEditorFromUri body');
-            const body = fnMatch![0];
-            assert.ok(
-                /\bcoerceToUri\s*\(/.test(body),
-                'openJsonEditorFromUri must run its first argument through coerceToUri(...)'
-            );
-            // 인자 시그니처가 `unknown` 이어야 좁은 `vscode.Uri` 타입 가정으로
-            // 회귀하지 않는다 (extension.ts 의 명령 람다도 raw 인자를 그대로 넘긴다).
-            assert.ok(
-                /openJsonEditorFromUri\(\s*context:\s*vscode\.ExtensionContext\s*,\s*\w+\??\s*:\s*unknown/.test(body),
-                'openJsonEditorFromUri must accept the raw menu argument typed as unknown, not vscode.Uri'
-            );
-        });
-    });
-
-    suite('webview: review round 2 contracts', () => {
-        const srcDir = path.resolve(__dirname, '..', '..', 'src');
-        const editorSource = readSourceForRegex(path.join(srcDir, 'jsonEditor.ts'));
-
-        test('primitive-array add/remove handlers sync editing input values into data first', () => {
-            // 회귀 가드: P1. 사용자가 input[data-arr-idx] 를 수정한 뒤
-            // + Add 또는 ✕ 를 누르면, mutation 핸들러가 syncEditingArrayCellToData
-            // 로 input.value 를 먼저 data 에 반영해야 한다. 그렇게 하지 않으면
-            // renderTable 이 DOM 을 갈아치우는 순간 input.value 가 영영 사라진다.
-            for (const marker of ['data-add-arr', 'data-remove-arr']) {
-                const re = new RegExp(marker + '[\\s\\S]{0,400}?syncEditingArrayCellToData\\(\\s*td\\s*\\)');
-                assert.ok(
-                    re.test(editorSource),
-                    'handler "' + marker + '" must call syncEditingArrayCellToData(td) before mutating arr'
-                );
-            }
-            // 동기화 후에야 splice/push 가 와야 한다 — splice/push 가 sync 호출
-            // 보다 앞에 있으면 사용자가 마지막에 수정한 input value 가 누락된다.
-            const removeBlock = editorSource.match(/data-remove-arr[\s\S]{0,1500}?arr\.splice\(/);
-            assert.ok(removeBlock, 'remove handler must end with arr.splice');
-            assert.ok(
-                /syncEditingArrayCellToData\([\s\S]*?\)[\s\S]*?arr\.splice\(/.test(removeBlock![0]),
-                'syncEditingArrayCellToData must precede arr.splice'
-            );
-            const addBlock = editorSource.match(/data-add-arr[\s\S]{0,1500}?arr\.push\(/);
-            assert.ok(addBlock, 'add handler must end with arr.push');
-            assert.ok(
-                /syncEditingArrayCellToData\([\s\S]*?\)[\s\S]*?arr\.push\(/.test(addBlock![0]),
-                'syncEditingArrayCellToData must precede arr.push'
-            );
-        });
-
-        test('pushHistory centralizes dirty + snapshot decision via lastSavedSnapshot', () => {
-            // 회귀 가드: P2-2. 수동 revert(foo→bar→foo) 시 데이터가 saved
-            // baseline 과 같아져도 dirty 표시가 남으면 안 된다. pushHistory 가
-            // snap !== lastSavedSnapshot 으로 판단해 setModified(dirtyNow) 를 호출
-            // 하고, dirty 일 때만 snapshot 을 보내야 한다.
-            const pushMatch = editorSource.match(/function pushHistory\(\) \{([\s\S]*?)\n    \}/);
-            assert.ok(pushMatch, 'could not locate pushHistory body');
-            const body = pushMatch![1];
-            assert.ok(
-                /const\s+dirtyNow\s*=\s*snap\s*!==\s*currentBaseline\(\)/.test(body),
-                'pushHistory must compute dirtyNow as snap !== lastSavedSnapshot'
-            );
-            assert.ok(
-                /setModified\(\s*dirtyNow\s*\)/.test(body),
-                'pushHistory must call setModified(dirtyNow) so manual revert clears the modified flag'
-            );
-            const all = body.match(/postMessage\(\s*\{\s*command:\s*'snapshot'/g) || [];
-            assert.strictEqual(all.length, 1, 'pushHistory should send the snapshot exactly once (within the dirty branch)');
-            assert.ok(
-                /if\s*\(\s*dirtyNow\s*\)\s*\{[\s\S]*?postMessage\(\s*\{\s*command:\s*'snapshot'/.test(body),
-                'pushHistory must gate the snapshot send on dirtyNow to avoid resurrecting a cleared recovery entry'
-            );
-        });
-
-        test('mutation handlers no longer call setModified(true) — pushHistory owns the decision', () => {
-            // 회귀 가드: P2-2 후속. 핸들러에 setModified(true) 가 남아 있으면
-            // 수동 revert 시 modified=true → modified=false 가 두 번 송신되어
-            // host 가 의미 없는 work 를 하고, 더 나쁘게는 race 가 다시 열린다.
-            // mutation 사이트들에서 setModified(true) 가 사라졌는지 정적 검사.
-            // 버튼 배선은 **블록을 통째로 떼어** 본다. 문자 창으로 보면 이웃
-            // 코드의 setModified(true) 에 걸려 거짓 실패가 난다 — 사이에 있던
-            // 함수를 번들로 옮기자 실제로 그렇게 됐다.
-            for (const marker of ['data-remove-arr', 'data-add-arr', 'data-convert', 'data-delete-row']) {
-                const block = editorSource.match(new RegExp(
-                    "document\\.querySelectorAll\\('\\[" + marker + "\\]'\\)\\.forEach\\([\\s\\S]*?\\n        \\}\\);"
-                ));
-                assert.ok(block, `${marker} 배선 블록을 찾지 못했다`);
-                assert.ok(
-                    !/setModified\(\s*true\s*\)/.test(block![0]),
-                    'handler "' + marker + '" must not call setModified(true) directly — pushHistory owns dirty state'
-                );
-            }
-            for (const marker of ['dragSrcIdx', 'btnAddRow']) {
-                const re = new RegExp(marker + '[\\s\\S]{0,1200}?setModified\\(\\s*true\\s*\\)');
-                assert.ok(
-                    !re.test(editorSource),
-                    'handler "' + marker + '" must not call setModified(true) directly — pushHistory owns dirty state'
-                );
-            }
-            // commitCell 의 changed 분기도 동일.
-            const commitMatch = editorSource.match(/function commitCell\(td\) \{([\s\S]*?)\n    \}\s*\n/);
-            assert.ok(commitMatch, 'could not locate commitCell body');
-            assert.ok(
-                !/setModified\(\s*true\s*\)/.test(commitMatch![1]),
-                'commitCell must not call setModified(true) — pushHistory owns dirty state'
-            );
-        });
-
-        test('tab click commits the active cell before switching sheets', () => {
-            // 회귀 가드: P1 (round 3). 탭 클릭은 즉시 renderTabs/renderTable 로
-            // DOM 을 갈아 치워 활성 셀의 td 를 detach 시킨다. blur 100ms timeout
-            // 은 isConnected 가드에 막혀 commit 이 스킵되어 입력이 유실된다.
-            // tab.onclick 핸들러가 commitActiveCellOrAbort() 를 먼저 호출해야 한다.
-            assert.ok(
-                /tab\.onclick\s*=\s*\(\)\s*=>\s*\{[\s\S]*?if\s*\(\s*!commitActiveCellOrAbort\(\)\s*\)\s*\{\s*return;\s*\}[\s\S]*?activeIdx\s*=\s*idx/.test(editorSource),
-                'tab.onclick must call commitActiveCellOrAbort() before mutating activeIdx and re-rendering'
-            );
-        });
-
-        test('Reload button commits the active cell before posting reload to host', () => {
-            // 회귀 가드: P1 (round 3). Reload 는 host 의 confirmDiscardIfDirty 를
-            // 거치지만, 활성 셀의 미커밋 입력은 아직 data 에 들어가지 않아 dirty
-            // 판정 자체가 거짓일 수 있다. webview 가 먼저 commit 을 시도해 입력을
-            // 보존하고, invalid 이면 reload 를 중단해야 한다.
-            assert.ok(
-                /btnReload[\s\S]*?addEventListener\(\s*'click'[\s\S]*?if\s*\(\s*!commitActiveCellOrAbort\(\)\s*\)\s*\{\s*return;\s*\}[\s\S]*?postMessage\(\s*\{\s*command:\s*'reload'/.test(editorSource),
-                'Reload click handler must commitActiveCellOrAbort() before posting reload'
-            );
-        });
-
-        test('cell-edit inputs broadcast draft snapshots on every keystroke', () => {
-            // 회귀 가드: P1 (round 3). 패널이 강제로 닫히는 시나리오에서 활성
-            // 셀의 미커밋 입력이 host recovery 에 남도록, 모든 cell-edit input/
-            // textarea 가 input 이벤트마다 draft snapshot 을 송신해야 한다.
-            assert.ok(
-                /document\.querySelectorAll\(\s*'\.cell-edit input,\s*\.cell-edit textarea'\s*\)[\s\S]*?addEventListener\(\s*'input'\s*,[\s\S]*?sendDraftSnapshot\(/.test(editorSource),
-                'every cell-edit input/textarea must wire an input listener that calls sendDraftSnapshot'
-            );
-            // sendDraftSnapshot 은 핵심 로직을 buildDraftSnapshot 헬퍼에 위임
-            // (round 4). 위임 사이트와 결과 분기(snapshot/clean) 모두 보존되는지
-            // 확인 — 직접 postMessage 만 호출하는 옛 코드로 회귀하면 타입 손실
-            // (Finding 1) / json-edit 미복구 (Finding 2) / clean revert 노이즈
-            // (Finding 3) 가 모두 부활한다.
-            const drafted = editorSource.match(/function sendDraftSnapshot\(input\) \{([\s\S]*?)\n    \}/);
-            assert.ok(drafted, 'could not locate sendDraftSnapshot');
-            const body = drafted![1];
-            assert.ok(
-                /buildDraftSnapshot\(\s*\{/.test(body),
-                'sendDraftSnapshot must delegate to buildDraftSnapshot (do not inline the deep-clone logic)'
-            );
-            assert.ok(
-                /result\.kind\s*===\s*'snapshot'[\s\S]*?setModified\(\s*true\s*\)[\s\S]*?postMessage\(\s*\{\s*command:\s*'snapshot'/.test(body),
-                'sendDraftSnapshot must call setModified(true) before posting `snapshot` so host currentIsDirty is set ' +
-                '(otherwise external-change watcher auto-reloads and discards in-flight typing, and clean-revert ' +
-                'setModified(false) is silently a no-op because modified never went true).'
-            );
-            assert.ok(
-                /result\.kind\s*===\s*'clean'[\s\S]*?setModified\(\s*false\s*\)/.test(body),
-                'sendDraftSnapshot must call setModified(false) on the clean result kind so host clears the recovery entry'
-            );
-            assert.ok(
-                /result\.kind\s*===\s*'skip'[\s\S]*?setModified\(\s*true\s*\)/.test(body),
-                'sendDraftSnapshot must call setModified(true) on the skip result kind too — the most common skip ' +
-                'case is json-edit textarea with mid-edit invalid JSON, where the user has uncommitted input but ' +
-                'no parseable draft to capture. Without dirty=true, external-change auto-reload and file-switch ' +
-                'silently discard that input.'
-            );
-        });
-
-        // buildDraftSnapshot 은 이제 한 벌뿐이라 '미러가 어긋났는가' 를 볼 것이 없다. 이 테스트가 정규식으로 보던 분기(deep clone · 타입 보존 · json-edit 파싱 · clean 판정)는 모두 buildDraftSnapshot 스위트가 실행으로 덮는다.
-
-        test('webview activeDraftState mirrors resolveActiveDraftState', () => {
-            // webview 는 외부 모듈을 import 하지 못하므로 두 벌이 존재한다.
-            // 실행 검증은 src/test/jsonEditorWebviewDraft.test.ts 가 실제 webview
-            // 스크립트를 돌려서 하고, 여기서는 **한쪽만 고치는 drift** 를 막는다.
-            const fn = editorSource.match(/function activeDraftState\(\) \{([\s\S]*?)\n    \}/);
-            assert.ok(fn, 'webview must define activeDraftState()');
-            const body = fn![1];
-            assert.ok(
-                /readActiveCellEdit\(document\.querySelector\('td\.editing'\)\)/.test(body),
-                'activeDraftState must read the active cell from the DOM'
-            );
-            // clean 판정을 buildDraftSnapshot 에 맡기지 않는 것(lastSavedSnapshot:
-            // null)은 이제 resolveActiveDraftState 안에 있고, 그쪽 스위트의
-            // '값을 바꾸지 않은 활성 셀은 커밋 스냅샷과 같아 clean 판정이 가능하다'
-            // 가 실행으로 덮는다. 여기서는 **위임한다는 사실**만 본다.
-            assert.ok(
-                /return resolveActiveDraftState\(data, active, lastRecoverableDraft\)/.test(body),
-                'activeDraftState must delegate the decision to the bundled resolveActiveDraftState'
-            );
-            // valid=false 분기도 resolveActiveDraftState 안이고, 그쪽 스위트의
-            // 'draft 로 표현할 수 없으면 valid=false ...' 가 실행으로 덮는다.
-            // keystroke 송신도 같은 수집기를 써야 한다. sendDraftSnapshot 이
-            // 자기 사본으로 DOM 을 읽으면, 저장 응답이 만드는 draft 와 갈라져
-            // (수집 규칙이 하나만 바뀌어도) 이번 버그가 되살아난다.
-            const drafted = editorSource.match(/function sendDraftSnapshot\(input\) \{([\s\S]*?)\n    \}/);
-            assert.ok(drafted, 'could not locate sendDraftSnapshot');
-            assert.ok(
-                /readActiveCellEdit\(td\)/.test(drafted![1]),
-                'sendDraftSnapshot must collect the active cell via readActiveCellEdit'
-            );
-            assert.ok(
-                !/querySelectorAll\(/.test(drafted![1]),
-                'sendDraftSnapshot must not re-implement DOM collection — readActiveCellEdit owns it'
-            );
-        });
-
-        test('markBaselineUnknown 도 미커밋 입력이 반영된 draft 를 recovery 로 보낸다', () => {
-            const branch = editorSource.match(/msg\.command === 'markBaselineUnknown'\)\s*\{([\s\S]*?)\n\s{8}\}/);
-            assert.ok(branch, 'could not locate the webview markBaselineUnknown branch');
-            assert.ok(
-                /const unknownDraft = activeDraftState\(\)/.test(branch![1]),
-                'markBaselineUnknown 이 커밋된 data 를 보내면 keystroke 마다 쌓아 둔 draft 가 옛 내용으로 덮인다'
-            );
-            assert.ok(
-                /if\s*\(unknownDraft\.recoveryData !== undefined\)\s*\{[\s\S]*?data:\s*unknownDraft\.recoveryData/.test(branch![1]),
-                'recoveryData 가 없으면(표현 가능한 draft 가 하나도 없음) 아무것도 보내지 않아야 한다'
-            );
-        });
-
-        test('recovery 로는 draft.data 가 아니라 recoveryData 를 보낸다', () => {
-            // valid draft 를 친 뒤 invalid 로 넘어간 상태에서 `draft.data`
-            // (=커밋된 것)를 보내면, host recovery 에 있던 그 valid draft 가
-            // 옛 내용으로 덮인다 — P1 유실이 invalid 경로에서 되살아난다.
-            // draft 를 담는 지역 변수 이름은 분기마다 다르다.
-            const branches: [string, string][] = [
-                ['saveResult', 'draft'],
-                ['setSavedBaseline', 'draft'],
-                ['markBaselineUnknown', 'unknownDraft'],
-            ];
-            for (const [command, varName] of branches) {
-                const branch = editorSource.match(
-                    new RegExp("msg\\.command === '" + command + "'\\)\\s*\\{([\\s\\S]*?)\\n\\s{8}\\}")
-                );
-                assert.ok(branch, `could not locate the webview branch for ${command}`);
-                const body = branch![1];
-                assert.ok(
-                    !new RegExp("command:\\s*'snapshot',\\s*data:\\s*" + varName + "\\.data").test(body),
-                    `${command} 가 커밋된 ${varName}.data 를 recovery 로 보낸다 — invalid 입력에서 직전 valid draft 를 덮는다`
-                );
-                assert.ok(
-                    new RegExp(varName + "\\.recoveryData !== undefined[\\s\\S]*?data:\\s*" + varName + "\\.recoveryData").test(body),
-                    `${command} 는 recoveryData 가 있을 때만 그것을 보내야 한다`
-                );
+        test('다시 읽기와 자동 다시 읽기는 10MB 를 넘는 파일을 읽지 않는다', async () => {
+            const big = '{"rows":[{"a":"' + 'x'.repeat(10 * 1024 * 1024 + 16) + '"}]}';
+            for (const trigger of ['reload', 'watcher'] as const) {
+                const panel = installPanel();
+                const filePath = writeJsonFile(`big-${trigger}.json`, { rows: [{ a: 1 }] });
+                await openJsonEditorFile(makeContext(), filePath);
+                fs.writeFileSync(filePath, big);
+                if (trigger === 'reload') {
+                    await panel.send({ command: 'reload' });
+                } else {
+                    await watcher.change!(vscode.Uri.file(filePath));
+                }
+                assert.deepStrictEqual(panel.commands('loadData'), [], `${trigger}: 한도를 넘는 파일을 읽어 제안했다`);
+                assert.strictEqual(panel.commands('markBaselineUnknown').length, 1, trigger);
+                assert.strictEqual(jsonPanelRegistry.isDirty(), true, trigger);
+                jsonPanelRegistry.clear();
             }
         });
 
-        test('마지막 valid draft 캐시는 표를 다시 그릴 때 풀린다', () => {
-            // 캐시를 남겨 두면 **다른 셀**의 invalid 입력에 옛 draft 가 recovery
-            // 로 나간다. commit / cancel / reload / 행 변경이 모두 renderTable 을
-            // 거치므로 그 한 곳에서 처리한다. (실행 검증은
-            // src/test/jsonEditorWebviewDraft.test.ts 가 하지만, renderTable 은
-            // 그 하네스에서 스텁이라 여기서 소스로 고정한다.)
-            const fn = editorSource.match(/function renderTable\(\) \{([\s\S]*?)\n    \}/);
-            assert.ok(fn, 'could not locate renderTable');
-            const body = fn![1];
-            const clearAt = body.indexOf('lastRecoverableDraft = undefined');
-            assert.ok(clearAt >= 0, 'renderTable 이 lastRecoverableDraft 를 비우지 않는다 — 옛 셀의 draft 가 살아남는다');
-            // 빈 시트는 early return 으로 빠진다. 그 뒤에서 비우면 **행이 하나도
-            // 없는 시트로 전환할 때만** 캐시가 살아남는 반쪽짜리가 된다.
-            const earlyReturnAt = body.indexOf('rows.length === 0');
-            assert.ok(earlyReturnAt >= 0, 'could not locate the empty-sheet early return');
-            assert.ok(
-                clearAt < earlyReturnAt,
-                'lastRecoverableDraft 해제가 빈 시트 early return 뒤에 있다 — 그 경로에서 옛 draft 가 남는다'
-            );
+        test('감시기는 디렉터리 전체(*)를 보고 경로로 대상만 고르며 create 도 같은 처리로 보낸다', async () => {
+            // basename 을 glob 으로 넘기면 `{` `}` 가 든 파일명에서 brace 확장 때문에
+            // 어떤 escape 로도 안전하게 매치되지 않는다.
+            const panel = installPanel();
+            const filePath = writeJsonFile('a{b,c}.json', { rows: [{ a: 1 }] });
+            await openJsonEditorFile(makeContext(), filePath);
+            const [pattern, ignoreCreate, ignoreChange, ignoreDelete] = watcher.args as [vscode.RelativePattern, boolean, boolean, boolean];
+            assert.strictEqual(pattern.pattern, '*');
+            assert.strictEqual(path.normalize(pattern.baseUri.fsPath), path.normalize(vscode.Uri.file(tempDir).fsPath));
+            assert.deepStrictEqual([ignoreCreate, ignoreChange, ignoreDelete], [false, false, false],
+                'atomic replace(삭제 + 생성)는 create 로만 보인다');
+
+            const sibling = writeJsonFile('ab.json', { rows: [] });
+            for (const [index, notify] of [watcher.change!, watcher.create!].entries()) {
+                await notify(vscode.Uri.file(sibling));
+                assert.deepStrictEqual(panel.commands('loadData').length, index, '같은 디렉터리의 다른 파일은 무시해야 한다');
+                // 크기가 다른 내용으로 바꾼다 — 같은 ms 안의 같은 크기 쓰기는 직접 쓴 것으로 본다.
+                const external = { rows: [{ a: index === 0 ? 100 : 'second change' }] };
+                fs.writeFileSync(filePath, JSON.stringify(external));
+                await notify(vscode.Uri.file(filePath));
+                assert.deepStrictEqual(panel.commands('loadData').at(-1)?.data, external);
+                await panel.send({ command: 'loadAck', loadId: panel.commands('loadData').at(-1).loadId, accepted: true });
+            }
         });
 
-        test('sendDraftSnapshot 이 마지막 valid draft 를 갱신·해제한다', () => {
-            const drafted = editorSource.match(/function sendDraftSnapshot\(input\) \{([\s\S]*?)\n    \}/);
-            assert.ok(drafted, 'could not locate sendDraftSnapshot');
-            const body = drafted![1];
-            assert.ok(
-                /'snapshot'[\s\S]{0,300}?lastRecoverableDraft = result\.data/.test(body),
-                'valid draft 를 기억해 두지 않으면 invalid 로 넘어간 순간 되돌려 보낼 것이 없다'
-            );
-            assert.ok(
-                /'clean'[\s\S]{0,300}?lastRecoverableDraft = undefined/.test(body),
-                'baseline 으로 되돌아왔으면 캐시도 풀어야 한다 — 사용자가 되돌린 값이 복구로 부활하면 안 된다'
-            );
-            assert.ok(
-                !/'skip'[\s\S]{0,200}?lastRecoverableDraft =/.test(body),
-                'skip(표현 불가) 에서 캐시를 건드리면 직전 valid draft 를 잃는다'
-            );
+        test('삭제 이벤트는 잠시 기다려 파일이 정말 없을 때만 알린다', async () => {
+            installPanel();
+            const filePath = writeJsonFile('deleted.json', { rows: [] });
+            await openJsonEditorFile(makeContext(), filePath);
+            const deletedNotice = () => warnings.filter(w => /삭제|deleted/.test(w));
+            watcher.remove!(); // atomic replace: 곧바로 다시 생긴다
+            await tick(350);
+            assert.deepStrictEqual(deletedNotice(), []);
+            fs.unlinkSync(filePath);
+            watcher.remove!();
+            assert.deepStrictEqual(deletedNotice(), [], '바로 알리면 atomic replace 에서 모달이 두 번 뜬다');
+            await tick(350);
+            assert.strictEqual(deletedNotice().length, 1);
         });
 
-        test('syncEditingArrayCellToData mutates arr in place to keep getActiveRows reference', () => {
-            // 회귀 가드: 헬퍼가 새 array 를 할당하면 row 객체의 reference 가
-            // 끊어져 getActiveRows()[rowIdx][col] 와 헬퍼 반환값이 분기한다.
-            // splice/push 가 원본에 안 가 사용자의 변경이 데이터에 반영되지 않는다.
-            // arr 자체의 in-place 갱신 패턴(arr.length = 0; for ... arr.push(v))
-            // 이 보존되었는지 확인.
-            const helper = editorSource.match(/function syncEditingArrayCellToData\(td\) \{([\s\S]*?)\n    \}/);
-            assert.ok(helper, 'could not locate syncEditingArrayCellToData');
-            const body = helper![1];
-            assert.ok(
-                /arr\.length\s*=\s*0/.test(body),
-                'syncEditingArrayCellToData must reset arr.length to 0 (in-place clear) instead of reassigning to a new array'
-            );
-            assert.ok(
-                /for\s*\([\s\S]*?of\s+newArr\s*\)[\s\S]*?arr\.push\(/.test(body),
-                'syncEditingArrayCellToData must repopulate arr via push so the original reference is preserved'
-            );
+        /**
+         * 복구본을 비우는 호스트 경로는 마지막으로 받은 snapshot 캐시도 비워야 한다.
+         * 남겨 두면 이후 invalid 입력처럼 snapshot 없이 dirty 만 다시 켜진 상태에서
+         * 외부 변경 "현재 편집 유지" 가 그 옛 snapshot 을 새 mtime 으로 되살린다.
+         */
+        const clearingSites: { name: string; clear: (panel: ReturnType<typeof installPanel>) => Promise<void> }[] = [
+            { name: 'modified=false', clear: async panel => { await panel.send({ command: 'modified', value: false }); } },
+            {
+                name: 'save 성공',
+                clear: async panel => {
+                    await panel.send({ command: 'save', data: { rows: [{ a: 2 }] }, seq: 1 });
+                    // ack 는 dirty 로 돌려준다 — ack 쪽의 정리와 섞이지 않게.
+                    await panel.send({ command: 'saveAck', seq: 1, dirty: true });
+                },
+            },
+            {
+                name: '다시 읽기 적용(loadAck)',
+                clear: async panel => {
+                    answerWarning = (_message, buttons) => buttons[0]; // 변경사항 버리기
+                    await panel.send({ command: 'reload' });
+                    const load = panel.commands('loadData').at(-1);
+                    assert.ok(load, '다시 읽기가 데이터를 제안하지 않았다');
+                    await panel.send({ command: 'loadAck', loadId: load.loadId, accepted: true });
+                },
+            },
+        ];
+        for (const site of clearingSites) {
+            test(`${site.name} 뒤에는 외부 변경 "유지" 가 옛 snapshot 을 되살리지 않는다`, async () => {
+                const { panel, filePath, ctx } = await openDirty(`cache-${clearingSites.indexOf(site)}.json`, { rows: [{ a: 1 }] }, { rows: [{ a: 2 }] });
+                await site.clear(panel);
+                assert.strictEqual(recoveryOf(ctx, filePath), undefined, `${site.name} 가 복구본을 비우지 않았다`);
+                await panel.send({ command: 'modified', value: true }); // snapshot 없는 dirty (mid-edit invalid)
+                answerWarning = keepAnswer;
+                fs.writeFileSync(filePath, JSON.stringify({ rows: [{ a: 'external' }] }));
+                await watcher.change!(vscode.Uri.file(filePath));
+                assert.strictEqual(recoveryOf(ctx, filePath), undefined, `${site.name} 뒤 캐시에 남은 옛 snapshot 이 복구본으로 되살아났다`);
+            });
+        }
+
+        test('다른 파일·같은 파일을 다시 열며 변경사항을 버리면 이전 복구본과 대기 중 snapshot 도 버린다', async () => {
+            for (const target of ['other', 'same'] as const) {
+                const ctx = makeContext();
+                const { panel, filePath } = await openDirty(`discard-${target}.json`, { rows: [{ a: 1 }] }, { rows: [{ a: 2 }] }, ctx);
+                await tick(350); // 디바운스가 지나 복구본이 기록됐다
+                assert.ok(recoveryOf(ctx, filePath), '전제: 복구본이 있어야 한다');
+                await panel.send({ command: 'snapshot', data: { rows: [{ a: 3 }] } }); // 디바운스 대기 중
+                answerWarning = (_message, buttons) => buttons[0]; // 변경사항 버리기
+                const next = target === 'other' ? writeJsonFile('discard-next.json', { rows: [] }) : filePath;
+                await openJsonEditorFile(ctx, next);
+                await tick(350);
+                assert.strictEqual(recoveryOf(ctx, filePath), undefined, `${target}: 버린 변경이 다음 열기의 복구 제안으로 되살아난다`);
+                assert.deepStrictEqual(infoPrompts, [], `${target}: 방금 버린 변경을 복구하겠느냐고 물었다`);
+                jsonPanelRegistry.clear();
+            }
+        });
+
+        test('복구본 쓰기는 직렬화된다 — 저장의 정리가 먼저 시작된 snapshot 쓰기에 덮이지 않는다', async () => {
+            let releaseFirst!: () => void;
+            let gated = false;
+            const ctx = makeContext(undefined, async () => {
+                if (gated) { return; }
+                gated = true;
+                await new Promise<void>(resolve => { releaseFirst = resolve; });
+            });
+            const { panel, filePath } = await openDirty('serial.json', { rows: [{ a: 1 }] }, { rows: [{ a: 2 }] }, ctx);
+            await tick(350); // 디바운스 타이머의 쓰기가 workspaceState.update 안에서 멈춘다
+            assert.ok(gated, '전제: snapshot 쓰기가 시작돼야 한다');
+            const saving = panel.send({ command: 'save', data: { rows: [{ a: 2 }] }, seq: 1 });
+            await tick(50);
+            releaseFirst();
+            await saving;
+            await tick(20);
+            assert.strictEqual(recoveryOf(ctx, filePath), undefined, '저장이 비운 복구본을 늦게 끝난 snapshot 쓰기가 되살렸다');
+        });
+
+        test('직접 쓴 변경만 무시한다 — mtime 이 같아도 크기가 다르면 외부 변경이다', async () => {
+            const panel = installPanel();
+            const filePath = writeJsonFile('self-write.json', { rows: [{ a: 1 }] });
+            await openJsonEditorFile(makeContext(), filePath);
+            for (const step of ['open', 'save'] as const) {
+                if (step === 'save') {
+                    await panel.send({ command: 'save', data: { rows: [{ a: 22 }] }, seq: 1 });
+                    await panel.send({ command: 'saveAck', seq: 1, dirty: false });
+                }
+                const before = fs.statSync(filePath);
+                // 우리가 쓴 그대로면 무시한다.
+                await watcher.change!(vscode.Uri.file(filePath));
+                assert.deepStrictEqual(panel.commands('loadData'), [], `${step}: 직접 쓴 파일을 외부 변경으로 봤다`);
+                // mtime 을 보존한 채 내용(크기)만 바꾼다 (`touch -r` 같은 도구).
+                fs.writeFileSync(filePath, JSON.stringify({ rows: [{ a: 'mtime preserved' }] }));
+                fs.utimesSync(filePath, before.atime, before.mtime);
+                await watcher.change!(vscode.Uri.file(filePath));
+                const load = panel.commands('loadData').at(-1);
+                assert.deepStrictEqual(load?.data, { rows: [{ a: 'mtime preserved' }] }, `${step}: mtime 보존형 외부 변경을 놓쳤다`);
+                await panel.send({ command: 'loadAck', loadId: load.loadId, accepted: true });
+                panel.posted.length = 0;
+                if (step === 'open') {
+                    // 다음 단계는 새로 연 상태에서 시작한다.
+                    jsonPanelRegistry.clear();
+                    fs.writeFileSync(filePath, JSON.stringify({ rows: [{ a: 1 }] }));
+                    await openJsonEditorFile(makeContext(), filePath);
+                }
+            }
+        });
+
+        test('메뉴 인자가 Uri 가 아니어도(SCM resourceState·배열) 그 파일을 연다', async () => {
+            const filePath = writeJsonFile('menu.json', { rows: [] });
+            for (const arg of [{ resourceUri: vscode.Uri.file(filePath) }, [vscode.Uri.file(filePath)]]) {
+                installPanel();
+                await openJsonEditorFromUri(makeContext(), arg);
+                assert.strictEqual(jsonPanelRegistry.getFilePath(), filePath);
+                jsonPanelRegistry.clear();
+            }
+        });
+
+        test('디스크를 읽지 못해 복구본으로 열면 webview 가 빈 객체여도 dirty 로 시작한다', async () => {
+            // 예전에는 "디스크 데이터 = {}" sentinel 을 썼다. 사용자가 실제로 빈 객체를
+            // 편집 중이면 clean 이 되어 host 가 유일한 복구본을 비웠다.
+            const panel = installPanel();
+            const filePath = writeJsonFile('broken-recovery.json', { rows: [] });
+            const stat = fs.statSync(filePath);
+            const ctx = makeContext({
+                [RECOVERY_STATE_KEY]: {
+                    [filePath]: { data: {}, isRootArray: false, fileMtimeMs: stat.mtimeMs, fileSize: stat.size, capturedAt: Date.now() },
+                },
+            });
+            fs.writeFileSync(filePath, '{ "rows": [');
+            answerInfo = buttons => buttons[0]; // 복구
+            await openJsonEditorFile(ctx, filePath);
+            assert.strictEqual(jsonPanelRegistry.getFilePath(), filePath, '복구본으로 열지 않았다');
+            const webview = bootJsonEditorWebview(panel.html());
+            assert.deepStrictEqual(webview.state().data, {});
+            assert.strictEqual(webview.state().modified, true, 'baseline 을 모르는데 빈 객체 편집이 clean 으로 시작했다');
         });
     });
 
@@ -2841,13 +3007,5 @@ suite('JsonEditorUtils Test Suite', () => {
             assert.deepStrictEqual(new Function(`return (${m![1]});`)(), payload);
         });
 
-        test('webview no longer decodes injected data via JSON.parse(atob(...))', () => {
-            const srcDir = path.resolve(__dirname, '..', '..', 'src');
-            const editorSource = readSourceForRegex(path.join(srcDir, 'jsonEditor.ts'));
-            assert.ok(
-                !/JSON\.parse\(atob\(/.test(editorSource),
-                'jsonEditor must not decode webview data with atob() — it is latin1 and mojibakes multi-byte chars'
-            );
-        });
     });
 });

@@ -217,7 +217,7 @@ suite('JSON Editor webview — 활성 셀 draft (실행 테스트)', () => {
             // 선언만 있는 상태 (webview 에서는 IIFE 지역 변수). 이 값을 읽고 쓰는
             // 로직 자체는 위 실제 함수들이 그대로 들고 온다. renderTable 이
             // 이것을 비우는 것만 여기서 재현되지 않으므로, 그쪽은
-            // jsonEditorUtils.test.ts 의 소스 가드로 고정한다.
+            // jsonEditorUtils.test.ts 의 webview 부팅 하네스가 실행으로 확인한다.
             'let lastRecoverableDraft;',
             // 이 시나리오와 무관한 협력자들은 스텁.
             'function updateUndoRedoButtons() {}',
