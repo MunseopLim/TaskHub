@@ -15,7 +15,8 @@ TaskHub/
 │   │                                  #   상세는 §주요 컴포넌트 > 1. TreeDataProvider 참조
 │   ├── actionCatalog.ts              # 공유 액션 스키마 검증·중복 검사·트리 순회
 │   ├── standalone/                   # cli.ts와 mcp.mts(stdio)가 core.ts의 워크스페이스·실행 정책을 공유
-│   │                                  # runner.ts 태스크 본문 실행(공용 엔진의 호스트), inputs.ts 비대화형 입력, process.ts 플랫폼별 자식 실행
+│   │                                  # runner.ts 태스크 본문 실행(공용 엔진의 호스트)·실행 전 검사, inputs.ts 비대화형 입력과 preview 입력 점검, process.ts 플랫폼별 자식 실행
+│   │                                  # runs.ts MCP 백그라운드 실행(서버 메모리에만 보관, 서버 종료 시 취소)
 │   │                                  # errors.ts 종료 코드, language.ts 터미널 로케일
 │   ├── language.ts                    # 호스트가 제공한 언어로 한국어·영어 선택
 │   ├── taskValues.ts                  # 공용 문자열·경로·반복 결과와 파일 쓰기

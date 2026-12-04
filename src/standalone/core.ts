@@ -2,15 +2,15 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { getActionsValidator, mergeActions, taskHubRoot, parseAndValidateActionsContent, traverseActionItems } from '../actionCatalog';
 import { locateActionSpans, runDoctorPerSource } from '../doctor';
-import { resolveWithinWorkspace } from '../pipelineUtils';
+import { buildTaskGraph, resolveWithinWorkspace } from '../pipelineUtils';
 import { buildPreviewReport } from '../previewRun';
 import type { Action, ActionItem } from '../schema';
 import { listActionRunHistory, readActionRunLog, RunLogStore, type ActionRunLogSource, RUN_LOG_DEFAULT_MAX_FILES, RUN_LOG_DEFAULT_MAX_TOTAL_BYTES,
     RUN_LOG_DEFAULT_RETENTION_DAYS } from '../runLogStore';
 import { t } from './language';
 import { TaskHubError } from './errors';
-import type { Inputs } from './inputs';
-import { executionIssues, runPipeline, type ConsoleListener } from './runner';
+import { checkInputs, type InputCheckEntry, type Inputs } from './inputs';
+import { executionIssues, ideOnlyReferences, preflightRun, runPipeline, type ConsoleListener } from './runner';
 
 /**
  * The actions file reduced to one action, with every other character blanked so lines and columns
@@ -29,6 +29,24 @@ export function isolateAction(rawText: string, id: string): string | undefined {
         isolated += kept ? char : ' ';
     }
     return isolated;
+}
+
+/** The input check appended to the Preview report. */
+function formatInputCheck(check: { ready: boolean; inputs: InputCheckEntry[]; unknownInputs: string[]; issues: string[] }): string {
+    const label: Record<InputCheckEntry['status'], string> = {
+        ok: t('확인됨', 'ok'), missing: t('누락', 'missing'), conditional: t('조건부 필요', 'needed if run'),
+        invalid: t('맞지 않음', 'invalid'), declined: t('거절', 'declined'), runtime: t('실행 시 결정', 'decided at run time'),
+    };
+    const lines = [t('입력 사전 점검', 'Input check'), '───────────'];
+    for (const entry of check.inputs) {
+        const value = entry.value === undefined ? '' : ' = ' + JSON.stringify(entry.value);
+        lines.push(`  [${label[entry.status]}] ${entry.taskId} (${entry.type})${value}${entry.reason ? ' — ' + entry.reason : ''}`);
+    }
+    if (!check.inputs.length) { lines.push(t('  입력이 필요한 태스크가 없습니다.', '  No task takes input.')); }
+    for (const key of check.unknownInputs) { lines.push(t(`  [알 수 없음] ${key} — 입력을 받는 태스크 ID가 아닙니다.`, `  [unknown] ${key} — not the ID of a task that takes input.`)); }
+    for (const issue of check.issues) { lines.push(`  ✗ ${issue}`); }
+    lines.push(check.ready ? t('결과: 실행 전 점검 통과', 'Result: ready to run') : t('결과: 실행 전에 고칠 문제가 있습니다', 'Result: fix the problems above before running'));
+    return lines.join('\n');
 }
 
 /** The action files exist but cannot be parsed or fail the schema. */
@@ -106,10 +124,20 @@ export class Workspace {
         return item;
     }
 
-    preview(id: string) {
-        return { actionId: id, report: buildPreviewReport(this.action(id), {
-            workspaceFolder: this.root, workspaceRoots: [this.root], extensionPath: this.extensionPath,
-        }) };
+    /**
+     * Without `inputs` this is the extension's Preview report. With them it also checks the inputs by the
+     * rules `run` applies, and lists steps standalone execution cannot run, without running anything.
+     */
+    preview(id: string, inputs?: Inputs) {
+        const item = this.action(id);
+        const report = buildPreviewReport(item, { workspaceFolder: this.root, workspaceRoots: [this.root], extensionPath: this.extensionPath });
+        if (!inputs) { return { actionId: id, report }; }
+        const tasks = item.action.tasks;
+        const issues = [...executionIssues(tasks), ...ideOnlyReferences(tasks)];
+        const { entries, unknownInputs } = checkInputs(tasks, buildTaskGraph(tasks, { dropMissingDeps: true }), inputs, this.root, this.extensionPath);
+        const ready = !issues.length && !unknownInputs.length && entries.every(entry => ['ok', 'conditional', 'runtime'].includes(entry.status));
+        const inputCheck = { ready, inputs: entries, unknownInputs, issues };
+        return { actionId: id, report: report + '\n\n' + formatInputCheck(inputCheck), inputCheck };
     }
 
     /** Doctor findings inside the action's definition, with their positions in the actions file. */
@@ -144,8 +172,23 @@ export class Workspace {
      * `source` is stored in the run log so VS Code History can tell CLI and MCP runs apart.
      */
     async run(id: string, inputs: Inputs, signal: AbortSignal, onOutput?: ConsoleListener, source: Exclude<ActionRunLogSource, 'extension'> = 'cli') {
+        return await this.start(id, inputs, signal, onOutput, source);
+    }
+
+    /**
+     * Like {@link run}, but trust, the action and the checks made before any task starts fail here, synchronously,
+     * so a caller that keeps the run in the background can reject it before giving out a run ID.
+     */
+    start(id: string, inputs: Inputs, signal: AbortSignal, onOutput?: ConsoleListener, source: Exclude<ActionRunLogSource, 'extension'> = 'cli') {
         this.requireTrust();
-        const result = await runPipeline(this.action(id), this.root, this.extensionPath, inputs, signal, !!this.options.captureOutput, onOutput, source);
+        const item = this.action(id);
+        preflightRun(item.action.tasks, inputs);
+        return this.execute(item, inputs, signal, onOutput, source);
+    }
+
+    private async execute(item: ActionItem & { action: Action }, inputs: Inputs, signal: AbortSignal, onOutput: ConsoleListener | undefined,
+        source: Exclude<ActionRunLogSource, 'extension'>) {
+        const result = await runPipeline(item, this.root, this.extensionPath, inputs, signal, !!this.options.captureOutput, onOutput, source);
         const { actionId, startedAt, finishedAt, outcome, error } = result.log;
         // Tasks a condition turned off, with the (already redacted) reason, so a skipped step is visible without the log.
         const skipped = result.log.tasks.filter(task => task.status === 'condition-skipped')

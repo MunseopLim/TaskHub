@@ -1980,6 +1980,7 @@ taskhub --help
 taskhub list --workspace /work/project
 taskhub doctor --workspace /work/project --json
 taskhub preview build --workspace /work/project
+taskhub preview build --workspace /work/project --input target=debug   # 입력 사전 점검
 taskhub run build --workspace /work/project --trust --input target=debug
 taskhub run build --workspace /work/project --trust --inputs-file inputs.json --json
 taskhub history --workspace /work/project --limit 10 --json
@@ -2009,6 +2010,19 @@ PowerShell에서는 `'{"slot":"array"}' | node bin/taskhub.cjs run demo.quickPic
 | 2 | 인자·설정 오류, 알 수 없는 ID, 필수 입력 누락 |
 | 3 | 워크스페이스 실행 신뢰 필요 |
 | 130 | 실행 취소 |
+
+`preview`에 `--input`이나 `--inputs-file`을 주면 아무것도 실행하지 않고 그 입력을 `run`과 같은 규칙으로 점검해 보고서 끝에 붙인다. JSON 결과에는 `inputCheck`로 들어간다. 입력을 받는 태스크마다 다음 상태 중 하나를 표시한다.
+
+| 상태 | 의미 |
+| --- | --- |
+| `ok` (확인됨) | 지금 값으로 실행할 수 있다 |
+| `missing` (누락) | 값이 없어 실행이 실패한다 |
+| `conditional` (조건부 필요) | `when` 조건이나 조건으로 건너뛸 수 있는 앞 태스크 결과에 달려 있어, 그 태스크가 실행될 때만 값이 필요하다 |
+| `invalid` (맞지 않음) | 고정 선택지의 항목 ID·표시 이름, `validatePattern`, 환경변수 이름, 경로 종류·개수와 맞지 않는다 |
+| `declined` (거절) | `confirm`이 `false`라 실행이 취소된다 |
+| `runtime` (실행 시 결정) | `itemsFromCommand`나 앞 태스크 결과로 만드는 선택지·경로 종류처럼 앞 단계 출력에 따라 정해지거나, 앞 단계가 만들 수 있는 아직 없는 경로다 |
+
+입력을 받지 않는 태스크 ID(`unknownInputs`)와 독립 실행이 거부하는 설정·VS Code 전용 내장 변수(`${file}`·`${selectedText}`·`${clipboard}` 등)를 쓰는 단계(`issues`)도 함께 표시한다. 하나라도 실행을 막으면 `ready`가 `false`이고 종료 코드 2로 끝난다. 비밀번호 입력값과 자격증명 환경변수의 값은 `***`로 바꾸어 표시한다. 입력을 주지 않으면 점검하지 않으며, 결과와 종료 코드는 기존 미리보기와 같다. 아직 값이 없는 입력을 확인하려면 `{}`를 넘긴다.
 
 `--json`은 성공·실패 결과를 표준 출력에 JSON 한 건으로 쓴다. `doctor`는 원본 파일 전체를 진단한다. `doctor ACTION`은 그 액션 정의 안의 진단과 독립 실행 제약을 함께 확인하며, 위치는 액션을 정의한 원본 파일의 줄·열이다. 파일에 스키마 오류가 있어 액션을 읽을 수 없으면 파일 전체 진단을 표시한다.
 
@@ -2077,4 +2091,19 @@ Codex CLI도 같은 형식으로 등록한다.
 codex mcp add taskhub -- taskhub mcp --workspace /work/project
 ```
 
-`list_actions`, `validate_action`, `preview_action`, `list_run_history`, `get_run_log`로 조회한다. `run_action`을 허용하려면 운영자가 시작 인자에 `--trust`를 추가한다. 도구 인자는 `actionId`, 선택적 `inputs`, 로그 조회용 `runId`, 이력 개수를 줄이는 선택적 `limit`이다. 워크스페이스·프리셋·신뢰 여부는 도구 인자로 바꿀 수 없다. `notifications/cancelled`, 클라이언트 연결 종료, CLI의 Ctrl+C 및 POSIX의 `SIGHUP`은 실행 중인 프로세스 트리 종료를 요청한다. 자식 프로세스는 MCP의 표준 입출력을 상속하지 않는다.
+`list_actions`, `validate_action`, `preview_action`, `list_run_history`, `get_run_log`로 조회한다. `run_action`을 허용하려면 운영자가 시작 인자에 `--trust`를 추가한다. 도구 인자는 `actionId`, 선택적 `inputs`, 로그 조회용 `runId`, 이력 개수를 줄이는 선택적 `limit`이다. `preview_action`에 `inputs`를 주면 CLI `preview`와 같은 입력 점검 결과(`inputCheck`)를 반환하고, `ready`가 `false`이면 오류 응답(`isError`)으로 표시한다. 워크스페이스·프리셋·신뢰 여부는 도구 인자로 바꿀 수 없다. `notifications/cancelled`, 클라이언트 연결 종료, CLI의 Ctrl+C 및 POSIX의 `SIGHUP`은 실행 중인 프로세스 트리 종료를 요청한다. 자식 프로세스는 MCP의 표준 입출력을 상속하지 않는다.
+
+`run_action`은 액션이 끝날 때까지 응답하지 않는다. 오래 걸리는 액션은 백그라운드 실행 도구로 시작해 두고 나중에 결과를 받는다. 모두 `--trust`가 필요하다.
+
+| 도구 | 동작 |
+| --- | --- |
+| `start_action` | `actionId`·`inputs`로 실행을 시작하고 `runId`를 바로 반환한다. 신뢰·액션·필수 입력·독립 실행 제약 오류는 `runId` 없이 `run_action`과 같은 종료 코드로 거부한다 |
+| `get_run_status` | `state`(`running`·`cancelling`·`finished`)와 시작·종료 시각을 반환한다. 끝난 실행에는 `run_action`과 같은 결과가 `result`로 들어간다 |
+| `wait_run` | 실행이 끝나거나 `timeoutSeconds`(0~600, 기본 30)가 지날 때까지 기다린 뒤 상태를 반환한다. 시간이 지나도 실행은 그대로 둔다 |
+| `read_run_output` | 최근 출력 `lines`줄(1~2000, 기본 100)을 반환한다. 줄 앞에 `[태스크ID]`(표준 오류는 `[태스크ID stderr]`)를 붙인다 |
+| `cancel_run` | 실행을 취소하고 프로세스 트리를 종료한다. `wait_run`으로 기다리면 `result.outcome`이 `cancelled`(종료 코드 130)다 |
+
+- 실행 상태는 MCP 서버 프로세스의 메모리에만 있다. 서버가 끝나면(클라이언트 연결 종료·Ctrl+C·`SIGHUP`) 진행 중인 실행을 취소하고, 각 실행이 프로세스 트리를 정리하고 실행 로그를 남긴 뒤 종료한다. 별도 데몬이나 분리된 백그라운드 프로세스는 만들지 않으므로 세션이 끝난 뒤에도 실행을 이어 가려면 [지속 터미널 도구](#지속-터미널-도구와-함께-사용)를 쓴다.
+- 한 서버에서 동시에 진행할 수 있는 백그라운드 실행은 4건이다. 넘으면 `runId` 없이 거부하므로 끝나기를 기다리거나 취소한 뒤 다시 시작한다. `run_action`은 이 수에 포함하지 않는다. 끝난 실행은 최근 50건까지 상태와 출력을 조회할 수 있다.
+- 끝난 실행은 `run_action`과 같은 실행 로그(`source: mcp`, `artifacts` 포함)로 남아 `list_run_history`·CLI `history`·VS Code History에 나타난다. `result.runId`가 실행 로그 ID이며, `get_run_log`는 백그라운드 실행의 `runId`도 받는다.
+- 출력은 실행당 최근 256 KiB만 보관한다. CLI의 실시간 출력과 같이 비밀번호 입력과 자격증명 환경변수의 값(4자 이상)을 `***`로 바꾸고, 비밀번호·환경 내장값과 그 파생 결과를 쓰는 태스크는 출력 대신 숨김 안내 한 줄만 남긴다. 비밀값을 인코딩하거나 일부만 출력하면 알아볼 수 없다. 실행 로그의 출력 저장은 `--capture-output`을 따른다.

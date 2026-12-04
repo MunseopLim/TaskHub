@@ -688,7 +688,8 @@ suite('Standalone Core, CLI and stdio MCP', function () {
             await client.init();
             const tools = (await client.request('tools/list')).result.tools;
             assert.deepEqual(tools.map((v: { name: string }) => v.name).sort(),
-                ['get_run_log', 'list_actions', 'list_run_history', 'preview_action', 'run_action', 'validate_action']);
+                ['cancel_run', 'get_run_log', 'get_run_status', 'list_actions', 'list_run_history', 'preview_action', 'read_run_output',
+                    'run_action', 'start_action', 'validate_action', 'wait_run']);
             assert.deepEqual((await client.call('list_actions')).data, invoke(['list']).data);
             assert.deepEqual((await client.call('preview_action', { actionId: 'build' })).data, invoke(['preview', 'build']).data);
             assert.equal((await client.call('validate_action', { actionId: 'build' })).data.valid, true);
@@ -718,12 +719,158 @@ suite('Standalone Core, CLI and stdio MCP', function () {
         } finally { await client.close(); }
     });
 
+    test('checks preview inputs by the run rules without running anything, masking sensitive values', async () => {
+        fs.writeFileSync(config, JSON.stringify([action('check', [
+            { id: 'name', type: 'inputBox', validatePattern: '^[a-z]+$' },
+            { id: 'pw', type: 'inputBox', password: true },
+            { id: 'mode', type: 'quickPick', items: ['debug', 'release'] },
+            { id: 'gated', type: 'confirm', when: { var: '${mode}', equals: 'release' } },
+            { id: 'dyn', type: 'quickPick', itemsFromCommand: 'node -e "console.log(1)"' },
+            { id: 'make', type: 'command', command: 'node', args: ['-e', ''] },
+            { id: 'later', type: 'fileDialog' },
+            { id: 'ide', type: 'command', command: 'node', args: ['-e', '', '${selectedText}'] },
+            { id: 'yes', type: 'confirm' },
+            { id: 'env', type: 'envPick' },
+        ]), action('build', pipeline)]));
+        // Without inputs, preview stays the plain report.
+        const plain = invoke(['preview', 'check']);
+        assert.equal(plain.code, 0);
+        assert.equal(plain.data.inputCheck, undefined);
+        const inputs = { name: 'ABC', pw: secret, mode: 'nope', dyn: 'x', later: 'not-yet.bin', extra: 'v', env: 'TASKHUB_NO_SUCH_VARIABLE' };
+        const checked = invoke(['preview', 'check'], inputs);
+        assert.equal(checked.code, 2);
+        assert.ok(!checked.stdout.includes(secret), checked.stdout);
+        const check = checked.data.inputCheck;
+        assert.equal(check.ready, false);
+        assert.deepEqual(Object.fromEntries(check.inputs.map((entry: { taskId: string; status: string }) => [entry.taskId, entry.status])), {
+            name: 'invalid', pw: 'ok', mode: 'invalid', gated: 'conditional', dyn: 'runtime', later: 'runtime', yes: 'missing', env: 'invalid',
+        });
+        assert.equal(check.inputs[1].value, '***');
+        assert.equal(check.inputs[0].value, 'ABC');
+        assert.deepEqual(check.unknownInputs, ['extra']);
+        assert.ok(check.issues.some((issue: string) => issue.startsWith('ide:') && issue.includes('${selectedText}')), check.issues.join('\n'));
+        assert.match(checked.data.report, /Input check/);
+        assert.equal(fs.existsSync(path.join(root, '.taskhub')), false);
+        // A declined confirmation would cancel the run.
+        const declined = spawnSync('node', [cli, 'preview', 'check', '--workspace', root, '--json', '--input', 'yes=false'], { encoding: 'utf8', env });
+        assert.equal(JSON.parse(declined.stdout).inputCheck.inputs.find((entry: { taskId: string }) => entry.taskId === 'yes').status, 'declined');
+        // --input works for preview as for run; a complete set is ready and exits 0.
+        const ready = spawnSync('node', [cli, 'preview', 'build', '--workspace', root, '--json', '--input', 'slot=Debug'], { encoding: 'utf8', env });
+        assert.equal(ready.status, 0, ready.stdout);
+        assert.equal(JSON.parse(ready.stdout).inputCheck.ready, true);
+        const client = mcp();
+        try {
+            await client.init();
+            const viaMcp = await client.call('preview_action', { actionId: 'check', inputs });
+            assert.equal(viaMcp.error, true);
+            assert.deepEqual(viaMcp.data, checked.data);
+            const good = await client.call('preview_action', { actionId: 'build', inputs: { slot: 'debug' } });
+            assert.equal(good.error, false);
+            assert.equal(good.data.inputCheck.ready, true);
+            assert.deepEqual((await client.call('preview_action', { actionId: 'build' })).data, invoke(['preview', 'build']).data);
+        } finally { await client.close(); }
+    });
+
+    test('starts background MCP runs, waits for them and links them to run logs and history', async () => {
+        fs.writeFileSync(config, JSON.stringify([action('build', pipeline), action('secrets', [
+            { id: 'pw', type: 'inputBox', password: true },
+            { id: 'leak', type: 'command', command: 'node', args: ['-e', 'console.log("token=" + process.env.API_TOKEN)'],
+                env: { API_TOKEN: secret } },
+            { id: 'derived', type: 'command', command: 'node', args: ['-e', 'console.log(process.argv[1])', '${pw.value}'] },
+        ])]));
+        const client = mcp('--trust', '--capture-output');
+        try {
+            await client.init();
+            const rejected = await client.call('start_action', { actionId: 'build' });
+            assert.equal(rejected.error, true);
+            assert.equal(rejected.data.exitCode, 2);
+            assert.equal(rejected.data.runId, undefined);
+            const started = await client.call('start_action', { actionId: 'build', inputs: { slot: 'debug' } });
+            assert.equal(started.error, false);
+            assert.match(started.data.runId, /^[0-9a-f-]{36}$/);
+            assert.equal(started.data.actionId, 'build');
+            const waited = (await client.call('wait_run', { runId: started.data.runId, timeoutSeconds: 20 })).data;
+            assert.equal(waited.state, 'finished');
+            assert.equal(waited.result.outcome, 'success');
+            assert.equal(waited.result.exitCode, 0);
+            assert.deepEqual((await client.call('get_run_status', { runId: started.data.runId })).data, waited);
+            // The background run ID and the run log ID read the same log, which History and `logs` also list.
+            const log = (await client.call('get_run_log', { runId: started.data.runId })).data;
+            assert.deepEqual(log, (await client.call('get_run_log', { runId: waited.result.runId })).data);
+            assert.deepEqual(log, invoke(['logs', waited.result.runId]).data);
+            assert.equal(log.source, 'mcp');
+            assert.deepEqual(log.tasks[2].artifacts, [path.join(fs.realpathSync.native(root), 'result')]);
+            assert.equal(invoke(['history']).data.runs[0].runId, waited.result.runId);
+            const output = (await client.call('read_run_output', { runId: started.data.runId })).data;
+            assert.equal(output.state, 'finished');
+            assert.match(output.output, /^\[probe stderr\] diagnostic$/m);
+            assert.ok(output.output.includes(`[probe] ${JSON.stringify(['--debug', arg])}`), output.output);
+            assert.equal((await client.call('read_run_output', { runId: started.data.runId, lines: 1 })).data.lines, 1);
+
+            const masked = await client.call('start_action', { actionId: 'secrets', inputs: { pw: secret } });
+            const done = (await client.call('wait_run', { runId: masked.data.runId, timeoutSeconds: 20 })).data;
+            assert.equal(done.result.outcome, 'success');
+            const text = (await client.call('read_run_output', { runId: masked.data.runId })).data.output;
+            assert.ok(!text.includes(secret), text);
+            assert.match(text, /^\[leak\] token=\*\*\*$/m);
+            assert.match(text, /^\[derived\] \(output hidden/m);
+        } finally { await client.close(); }
+    });
+
+    test('limits background MCP runs, cancels them and stops their process trees', async () => {
+        longAction();
+        const sleep = { id: 'sleep', type: 'command', command: 'node', args: ['-e', 'setTimeout(() => {}, 20000)'] } as Task;
+        const actions = JSON.parse(fs.readFileSync(config, 'utf8'));
+        fs.writeFileSync(config, JSON.stringify([...actions, action('sleep', [sleep]), action('build', pipeline)]));
+        const client = mcp('--trust');
+        try {
+            await client.init();
+            const long = (await client.call('start_action', { actionId: 'long' })).data;
+            await until(() => pidFrom('pid') > 0);
+            const others = [];
+            for (let index = 0; index < 3; index++) { others.push((await client.call('start_action', { actionId: 'sleep' })).data.runId); }
+            const refused = await client.call('start_action', { actionId: 'sleep' });
+            assert.equal(refused.error, true);
+            assert.equal(refused.data.runId, undefined);
+            assert.match(refused.data.error, /4/);
+            // run_action keeps its own policy: it is not counted against background runs.
+            const quick = await client.call('run_action', { actionId: 'build', inputs: { slot: 'debug' } });
+            assert.equal(quick.data.outcome, 'success');
+            const timedOut = (await client.call('wait_run', { runId: long.runId, timeoutSeconds: 0 })).data;
+            assert.equal(timedOut.state, 'running');
+            assert.equal((await client.call('cancel_run', { runId: long.runId })).data.state, 'cancelling');
+            const cancelled = (await client.call('wait_run', { runId: long.runId, timeoutSeconds: 20 })).data;
+            assert.equal(cancelled.state, 'finished');
+            assert.equal(cancelled.result.outcome, 'cancelled');
+            assert.equal(cancelled.result.exitCode, 130);
+            // The run ends only after the cancelled command's process tree is gone.
+            if (process.platform !== 'win32') { assert.ok(childGone(), 'the cancelled run finished while its process was still running'); }
+            await until(() => childGone() && childGone('parent-pid'));
+            assert.equal(fs.existsSync(path.join(root, 'after')), false);
+            assert.equal((await client.call('start_action', { actionId: 'sleep' })).error, false);
+            await client.call('cancel_run', { runId: others[0] });
+        } finally { await client.close(); }
+        // Closing the server cancels the runs still going and logs each before it exits.
+        const history = invoke(['history']).data.runs;
+        assert.equal(history.filter((run: { actionId: string; outcome: string }) => run.actionId === 'sleep' && run.outcome === 'cancelled').length, 4);
+        assert.ok(history.every((run: { source: string }) => run.source === 'mcp'));
+    });
+
     test('keeps MCP launch policy immutable and handles unknown tools and invalid arguments', async () => {
         const client = mcp();
         try {
             assert.ok((await client.request('tools/list')).error);
             await client.init();
             assert.equal((await client.call('run_action', { actionId: 'build' })).data.exitCode, 3);
+            const untrusted = await client.call('start_action', { actionId: 'build', inputs: { slot: 'debug' } });
+            assert.equal(untrusted.error, true);
+            assert.equal(untrusted.data.exitCode, 3);
+            assert.equal(untrusted.data.runId, undefined);
+            for (const [name, args] of [['wait_run', { runId: 'x', timeoutSeconds: 601 }], ['read_run_output', { runId: 'x', lines: 0 }],
+                ['cancel_run', {}], ['preview_action', { actionId: 'build', inputs: [] }]]) {
+                assert.equal((await client.request('tools/call', { name, arguments: args })).error.code, -32602);
+            }
+            assert.equal((await client.call('get_run_status', { runId: 'unknown' })).data.exitCode, 2);
             for (const [name, args] of [['unknown', {}], ['run_action', { actionId: 'build', trusted: true }],
                 ['list_actions', { workspace: '..' }], ['run_action', { actionId: 'build', inputs: { slot: {} } }]]) {
                 assert.equal((await client.request('tools/call', { name, arguments: args })).error.code, -32602);
