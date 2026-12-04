@@ -774,7 +774,9 @@ suite('Memory Map 빠른 열기 · Refresh', () => {
 
         const stableHtml = panelRegistry.getHtml(filePath) ?? '';
         const stableRenderId = fake.harness.renderId();
-        assert.ok(stableHtml.includes('96.0 KB'), 'cold open은 PT_LOAD의 메모리 크기를 사용해야 한다');
+        // PT_LOAD memsz 는 용량이 아니라 적재 범위다. 크기 대신 그 범위(96 KiB)와 용량 미확인을 표시한다.
+        assert.ok(stableHtml.includes('0x08000000–0x08017FFF'), 'cold open은 PT_LOAD의 적재 범위를 사용해야 한다');
+        assert.ok(stableHtml.includes('capacity-unknown-note'), 'PT_LOAD 영역은 용량 미확인으로 표시해야 한다');
 
         await fake.harness.send({ command: 'refresh' });
 

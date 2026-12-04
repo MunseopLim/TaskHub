@@ -1,6 +1,6 @@
 import * as assert from 'assert';
 import * as vm from 'vm';
-import { buildHexViewerHtml, buildHexViewerPayload, buildHexViewerStrings, HexViewerPreferences, HexViewerSelection } from '../hexViewer';
+import { buildHexViewerHtml, buildHexViewerPayload, buildHexViewerStrings, HexFileRangeView, HexViewerPreferences, HexViewerSelection } from '../hexViewer';
 import { HexParseResult, parseBinary, parseIntelHex, parseSrec } from '../hexParser';
 
 /** 실제 생성된 스크립트 전체를 실행한다. DOM은 이벤트·포커스·표 조회 경계만 제공한다. */
@@ -10,6 +10,7 @@ function runViewer(bytes: number[], options: {
     result?: HexParseResult;
     maxDataReads?: number;
     maxHighlightAdds?: number;
+    rangeView?: HexFileRangeView;
 } = {}) {
     let focused: FakeElement | null = null;
     let selectedText = '';
@@ -76,7 +77,7 @@ function runViewer(bytes: number[], options: {
         'hexContainer', 'hexHead', 'hexBody', 'statusBar', 'unitSize', 'endian', 'gotoInput',
         'gotoBtn', 'findBar', 'findMode', 'findHexInput', 'findInfo', 'findBtn', 'findClose',
         'findNext', 'findPrev', 'hexLoading', 'gotoError', 'hexAnnounce',
-        'hexClipboardStatus',
+        'hexClipboardStatus', 'hexRangeStale', 'hexRangeRefresh',
     ];
     const elements = Object.fromEntries(ids.map(id => [id,
         new FakeElement(['gotoInput', 'findHexInput'].includes(id) ? 'INPUT' : 'DIV')
@@ -90,7 +91,7 @@ function runViewer(bytes: number[], options: {
     let nextTimer = 0;
     const delayed = new Map<number, { callback: () => unknown; delay: number }>();
     const result = options.result ?? parseBinary(Buffer.from(bytes));
-    const html = buildHexViewerHtml('interaction.bin', result, undefined, undefined, options.preferences);
+    const html = buildHexViewerHtml('interaction.bin', result, undefined, undefined, options.preferences, undefined, options.rangeView);
     let dataReads = 0;
     let highlightAdds = 0;
     class BoundedSet extends Set<number> {
@@ -750,5 +751,25 @@ suite('HEX/SREC 손상 레코드', () => {
             const html = buildHexViewerHtml('damaged-prefix', result);
             assert.ok(html.includes(buildHexViewerStrings().invalidRecords.replace('{n}', '2')));
         }
+    });
+});
+
+suite('Hex Viewer 파일 범위 보기', () => {
+    test('원본 변경 알림을 받으면 안내를 보이고, 새로 고침 버튼은 호스트에 요청만 보낸다', async () => {
+        const viewer = runViewer([1, 2, 3, 4], {
+            result: parseBinary(Buffer.from([1, 2, 3, 4]), 0x1000),
+            rangeView: { label: 'main', offset: 0x1000, length: 4, onRequestSourceRefresh: () => undefined },
+        });
+        const stale = viewer.elements.hexRangeStale as any;
+        stale.hidden = true;
+        await viewer.load({ startOffset: 0, endOffset: 3 });
+        assert.deepStrictEqual(viewer.selectedCells(), ['0', '1', '2', '3'], '범위 전체를 처음 선택해야 한다');
+        assert.strictEqual(stale.hidden, true);
+
+        await viewer.postToViewer({ command: 'hexSourceChanged' });
+        assert.strictEqual(stale.hidden, false, '원본 변경 안내가 보이지 않는다');
+
+        await viewer.elements.hexRangeRefresh.dispatch('click');
+        assert.ok(viewer.messages.some(message => message.command === 'refreshRangeSource'));
     });
 });

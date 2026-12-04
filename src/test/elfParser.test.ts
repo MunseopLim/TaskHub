@@ -11,6 +11,8 @@ import {
     formatSize,
     formatHex,
     resolveElfFileRange,
+    isMemoryCapacityKnown,
+    memoryUsagePercent,
     ElfSection,
     ElfSymbol,
     ElfSegment,
@@ -1127,5 +1129,65 @@ suite('ELF Parser Test Suite', () => {
             buf[0] = 0x00; buf[1] = 0x00; buf[2] = 0x00; buf[3] = 0x00;
             assert.throws(() => parseElf32(buf), /valid ELF/);
         });
+    });
+});
+
+suite('영역 용량 출처 (자동 감지 = 용량 미확인)', () => {
+    // 로드맵 예: 40 KiB 를 쓴 Flash. PT_LOAD memsz 를 용량으로 쓰면 100% 와 포화 경고가 나왔다.
+    const used = 40 * 1024;
+    const sections: ElfSection[] = [
+        { name: '.text', type: 1, flags: 6, addr: 0x08000000, offset: 0x100, size: used - 0x40,
+            isAlloc: true, isWrite: false, isExec: true, isNoBits: false },
+        // 정렬 패딩 뒤의 읽기 전용 데이터. 적재 범위 안 빈 주소는 여유 공간이 아니다.
+        { name: '.rodata', type: 1, flags: 2, addr: 0x08000000 + used - 0x20, offset: 0x100 + used - 0x20, size: 0x20,
+            isAlloc: true, isWrite: false, isExec: false, isNoBits: false },
+    ];
+    const segments: ElfSegment[] = [{ type: 1, offset: 0x100, vaddr: 0x08000000, paddr: 0x08000000,
+        filesz: used, memsz: used, flags: 5, isRead: true, isWrite: false, isExec: true }];
+
+    test('자동 감지 영역은 용량 출처를 elf-load 로 표시하고 사용률·여유 공간을 내지 않는다', () => {
+        const regions = autoDetectRegions(segments, sections);
+        assert.deepStrictEqual(regions.map(region => region.capacitySource), ['elf-load']);
+        const [usage] = computeMemoryUsage(sections, regions, segments, 0x100 + used);
+        assert.strictEqual(isMemoryCapacityKnown(usage), false);
+        assert.strictEqual(memoryUsagePercent(usage), undefined, '용량을 모르면 사용률이 없다');
+        assert.strictEqual(usage.used, used - 0x20, '사용 바이트는 실제로 놓인 섹션 기준이다');
+        assert.deepStrictEqual(usage.freeSpaces, [], '적재 범위 안의 빈 주소를 [FREE] 로 내면 안 된다');
+        assert.strictEqual(usage.origin, 0x08000000);
+        const [symbolUsage] = computeSymbolUsage([], sections, regions, segments);
+        assert.strictEqual(symbolUsage.capacitySource, 'elf-load');
+    });
+
+    test('텍스트·요약 보고서는 적재 범위·사용 바이트·용량 미확인만 적고 포화 경고를 내지 않는다', () => {
+        const regions = autoDetectRegions(segments, sections);
+        const usage = computeMemoryUsage(sections, regions, segments);
+        const text = generateTextReport('fw.elf', 0, used, 0, [], usage);
+        assert.ok(text.includes('FLASH: 40.0 KB used | Load range: 0x08000000–0x08009FFF | Capacity: unknown'), text);
+        assert.ok(!/\d+\.\d%/.test(text.split('--- All Sections ---')[0]), '용량 미확인 영역에 사용률이 있다');
+        const summary = generateSummaryReport('fw.elf', '/fw.elf', 0, used, 0, [], usage, regions);
+        assert.ok(summary.includes('| FLASH | 0x08000000 | unknown | 40.0 KB | — | — | capacity unknown — load range 0x08000000–0x08009FFF |'), summary);
+        assert.ok(summary.includes('### FLASH — 40.0 KB used (capacity unknown)'));
+        assert.ok(summary.includes('_Capacity unknown:'), '용량 미확인 이유를 적어야 한다');
+        assert.ok(!summary.includes('Saturated'), '적재 범위로 포화 경고를 냈다');
+        assert.ok(!summary.includes('100.0%'));
+        assert.ok(!summary.includes('Largest free hole'), '적재 범위 빈 주소를 여유 공간으로 적었다');
+    });
+
+    test('확인한 용량은 출처와 그 용량 기준의 사용률을 적는다 (256 KiB → 15.6%)', () => {
+        const regions: MemoryRegion[] = [{ name: 'FLASH', origin: 0x08000000, size: 256 * 1024,
+            capacitySource: 'linker', capacitySourceName: 'board.ld' }];
+        const usage = computeMemoryUsage(sections, regions, segments);
+        assert.strictEqual(memoryUsagePercent(usage[0])?.toFixed(1), '15.6');
+        const text = generateTextReport('fw.elf', 0, used, 0, [], usage);
+        assert.ok(text.includes('(15.6%)') && text.includes('Capacity: linker script (board.ld)'), text);
+        const summary = generateSummaryReport('fw.elf', '/fw.elf', 0, used, 0, [], usage, regions);
+        assert.ok(summary.includes('| 15.6% | linker script (board.ld) |'), summary);
+        assert.ok(!summary.includes('Saturated'));
+        assert.ok(summary.includes('Largest free hole'), '확인한 용량에서는 여유 공간을 적는다');
+
+        const tight: MemoryRegion[] = [{ name: 'FLASH', origin: 0x08000000, size: 48 * 1024, capacitySource: 'settings' }];
+        const tightSummary = generateSummaryReport('fw.elf', '/fw.elf', 0, used, 0, [],
+            computeMemoryUsage(sections, tight, segments), tight);
+        assert.ok(tightSummary.includes('Saturated regions (≥80%): FLASH (83.3%)'), tightSummary);
     });
 });
