@@ -1915,6 +1915,23 @@ PowerShell에서는 `'{"slot":"array"}' | node bin/taskhub.cjs run demo.quickPic
 
 `--json`은 성공·실패 결과를 표준 출력에 JSON 한 건으로 쓴다. `doctor`는 원본 파일 전체를 진단한다. `doctor ACTION`은 그 액션 정의 안의 진단과 독립 실행 제약을 함께 확인하며, 위치는 액션을 정의한 원본 파일의 줄·열이다. 파일에 스키마 오류가 있어 액션을 읽을 수 없으면 파일 전체 진단을 표시한다.
 
+### 지속 터미널 도구와 함께 사용
+
+오래 걸리는 액션은 hc(herdr-core)처럼 터미널을 유지하는 별도 도구에서 시작하고 기다릴 수 있다. TaskHub에 들어 있는 도구가
+아니며, 아래는 hc를 설치한 환경의 예다. hc 옵션과 섞이지 않도록 TaskHub 명령은 `--` 뒤에 쓴다.
+
+```sh
+hc run --bg --name build -- taskhub run build --workspace /work/project --trust --capture-output
+hc wait build                # 끝날 때까지 기다리고 종료 코드를 받는다
+hc read build --lines 50     # [태스크ID] 출력과 요약 줄(실행 로그: <runId>)
+taskhub logs <runId> --workspace /work/project --json
+hc rm build
+```
+
+`hc wait`는 기본 180초가 지나면 실행을 그대로 둔 채 돌아오므로 다시 기다린다. 실행 중에는 `hc attach build`로 출력을 직접 보고,
+`hc interrupt build`는 Ctrl+C와 같아 실행 취소(종료 코드 130)로 끝난다. 결과를 프로그램으로 읽으려면 `taskhub run`에 `--json`을
+붙인다. 이때는 명령 출력 없이 결과 JSON 한 건만 화면에 남는다. 그 사이 같은 폴더에서 다른 실행이 없었다면 `taskhub history --limit 1 --json`의 항목도 같은 `runId`다.
+
 ### Stdio MCP
 
 #### 설치된 확장으로 사용

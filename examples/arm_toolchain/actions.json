@@ -1,0 +1,133 @@
+[
+    {
+        "id": "arm.size",
+        "title": "ARM: ELF 크기 요약 (PATH)",
+        "action": {
+            "description": "arm-none-eabi-size로 ELF의 text/data/bss 크기를 표시합니다.",
+            "tasks": [
+                {
+                    "id": "elf",
+                    "type": "fileDialog",
+                    "options": {
+                        "title": "ELF 선택",
+                        "openLabel": "크기 보기",
+                        "filters": { "ELF": ["elf", "axf", "out"], "All files": ["*"] }
+                    }
+                },
+                {
+                    "id": "size",
+                    "type": "command",
+                    "command": "arm-none-eabi-size",
+                    "args": ["--format=berkeley", "${elf.path}"],
+                    "revealTerminal": "always"
+                }
+            ]
+        }
+    },
+    {
+        "id": "arm.nm.sizeSort",
+        "title": "ARM: 큰 심볼 순서 (PATH)",
+        "action": {
+            "description": "arm-none-eabi-nm --size-sort로 크기가 큰 심볼부터 표시합니다.",
+            "tasks": [
+                {
+                    "id": "elf",
+                    "type": "fileDialog",
+                    "options": {
+                        "title": "ELF 선택",
+                        "openLabel": "심볼 보기",
+                        "filters": { "ELF": ["elf", "axf", "out"], "All files": ["*"] }
+                    }
+                },
+                {
+                    "id": "nm",
+                    "type": "command",
+                    "command": "arm-none-eabi-nm",
+                    "args": ["--print-size", "--size-sort", "--reverse-sort", "--demangle", "${elf.path}"],
+                    "revealTerminal": "always"
+                }
+            ]
+        }
+    },
+    {
+        "id": "arm.addr2line",
+        "title": "ARM: 주소 → 함수·소스 위치 (PATH)",
+        "action": {
+            "description": "arm-none-eabi-addr2line으로 PC 등 코드 주소를 함수명과 소스 위치로 바꿉니다.",
+            "tasks": [
+                {
+                    "id": "elf",
+                    "type": "fileDialog",
+                    "options": {
+                        "title": "ELF 선택",
+                        "openLabel": "주소 해석",
+                        "filters": { "ELF": ["elf", "axf", "out"], "All files": ["*"] }
+                    }
+                },
+                {
+                    "id": "address",
+                    "type": "inputBox",
+                    "prompt": "해석할 코드 주소 (16진수)",
+                    "placeHolder": "0x08001234",
+                    "validatePattern": "^(0[xX])?[0-9a-fA-F]+$",
+                    "validateMessage": "16진수 주소를 입력하세요. 예: 0x08001234"
+                },
+                {
+                    "id": "addr2line",
+                    "type": "command",
+                    "command": "arm-none-eabi-addr2line",
+                    "args": ["-e", "${elf.path}", "--functions", "--demangle", "--inlines", "--pretty-print", "${address}"],
+                    "revealTerminal": "always"
+                }
+            ]
+        }
+    },
+    {
+        "id": "arm.objdump.range",
+        "title": "ARM: 주소 범위 disassembly (PATH)",
+        "action": {
+            "description": "arm-none-eabi-objdump로 시작·끝 주소 사이의 disassembly와 소스 줄 번호를 표시합니다.",
+            "tasks": [
+                {
+                    "id": "elf",
+                    "type": "fileDialog",
+                    "options": {
+                        "title": "ELF 선택",
+                        "openLabel": "disassembly 보기",
+                        "filters": { "ELF": ["elf", "axf", "out"], "All files": ["*"] }
+                    }
+                },
+                {
+                    "id": "start",
+                    "type": "inputBox",
+                    "prompt": "시작 주소 (0x로 시작하는 16진수)",
+                    "placeHolder": "0x08001200",
+                    "validatePattern": "^0[xX][0-9a-fA-F]+$",
+                    "validateMessage": "0x로 시작하는 16진수 주소를 입력하세요."
+                },
+                {
+                    "id": "stop",
+                    "type": "inputBox",
+                    "prompt": "끝 주소 (이 주소는 포함하지 않음)",
+                    "placeHolder": "0x08001300",
+                    "validatePattern": "^0[xX][0-9a-fA-F]+$",
+                    "validateMessage": "0x로 시작하는 16진수 주소를 입력하세요."
+                },
+                {
+                    "id": "objdump",
+                    "type": "command",
+                    "command": "arm-none-eabi-objdump",
+                    "args": [
+                        "--disassemble",
+                        "--demangle",
+                        "--line-numbers",
+                        "--start-address=${start}",
+                        "--stop-address=${stop}",
+                        "${elf.path}"
+                    ],
+                    "revealTerminal": "always"
+                }
+            ]
+        }
+    }
+]
