@@ -18,7 +18,7 @@ toolchain이 이미 제공하는 기능을 연결하고, 반복 작업과 임베
 - 내부 리팩터링이나 추측성 호환 기능은 사용자 결과가 확정된 뒤 구현 항목으로 올립니다.
 - 실제 사용자 사례 또는 재현 fixture가 없는 큰 기능은 활성 로드맵에 두지 않습니다.
 
-## 남은 확인 (0.9.16 기준)
+## 남은 확인 (0.9.18 기준)
 
 0.9.4 검토에서 정한 Memory Map 용량 출처·바이트 범위 보기, CLI·MCP 실행 기록과 보고서에서 산출물 열기,
 대표 예제 시작, CLI·MCP 입력 사전 점검, 선호 소스 루트·빌드 복사본 이동, ARM toolchain Action 예제는
@@ -68,8 +68,12 @@ toolchain이 이미 제공하는 기능을 연결하고, 반복 작업과 임베
 
 ## 실행 모듈의 기술 부채
 
-`extension.ts`의 프로세스 실행·종료와 태스크 준비를 분리하고 `executeSingleTask`·`prepareTaskExecution`의
-`any` 경계를 스키마 기반 타입으로 좁힙니다. 기존 export와 실행 경로 통합 테스트를 유지하면서 책임별로
-진행합니다. 환경 병합과 시스템 셸 경로는 `processEnvironment.ts`로 분리했으며, 나머지 영역은 실행 결과를
-바꾸지 않는 별도 리팩터링으로 다룹니다. MCP 지원의 전제 조건은 아닙니다. 실행 흐름은 이미
-[pipelineEngine.ts](../src/pipelineEngine.ts)를 함께 쓰고, 태스크 단위 실행의 결과 차이는 실행 동등성 테스트가 확인합니다.
+0.9.17에서 `shell`·`command` 태스크의 프로세스 실행·출력 수집·중지·시간 제한 처리를
+[taskProcess.ts](../src/taskProcess.ts)로 옮기고 `executeSingleTask`·`prepareTaskExecution`의 `any` 경계를
+스키마 기반 타입으로 좁혔습니다. 환경 병합과 시스템 셸 경로는 `processEnvironment.ts`에 있습니다. 남은 단계는
+실행 결과를 바꾸지 않는 별도 리팩터링으로, 기존 export와 실행 경로·실행 동등성 테스트를 유지하며 진행합니다.
+
+- VS Code Task 경로(`prepareTaskExecution`·`createShellExecution`·`executeStreamedTask`와 실행 중 Task 목록)를
+  `extension.ts`에서 분리하고, Stop All이 보는 실행 목록을 하나로 합칩니다.
+- 대화형 태스크 핸들러와 입력 기억 함수에 남은 `any`를 스키마 타입으로 좁힙니다.
+- `executeSingleTask`의 태스크 종류별 분기를 핸들러 단위로 나눕니다.
