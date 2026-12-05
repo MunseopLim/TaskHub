@@ -58,6 +58,7 @@
   "cmd.viewHistoryOutput": "View Output",
   "cmd.viewHistoryCommand": "View Executed Command",
   "cmd.deleteHistoryItem": "Delete History Item",
+  "cmd.hideHistoryRunLog": "Hide from History",
   "cmd.clearAllHistory": "Clear All History",
   "cmd.toggleHistoryPanel": "Toggle History Panel",
   "cmd.applyPreset": "Apply Preset",

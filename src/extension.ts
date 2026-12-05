@@ -4126,6 +4126,7 @@ import {
     HistoryProvider,
     historyEntryFromRunLog,
     type HistoryRunLogReference,
+    type RunLogHistoryLoad,
     isToolHistoryEntry,
     startHistoryAutoRefresh,
 } from './providers/historyProvider';
@@ -4457,6 +4458,28 @@ export async function confirmDeleteHistoryItem(actionTitle: string): Promise<boo
         'Yes'
     );
     return confirm === 'Yes';
+}
+
+/**
+ * `taskhub.clearAllHistory`의 모달 확인. 명시적으로 '모두 지우기'를 누를 때만 true다.
+ * 저장된 기록은 지우지만 CLI·MCP 실행은 로그 파일을 남긴 채 숨긴다는 사실을 본문에 밝힌다.
+ */
+export async function confirmClearAllHistory(): Promise<boolean> {
+    const clearAllLabel = t('모두 지우기', 'Clear All');
+    const confirm = await vscode.window.showWarningMessage(
+        t('모든 실행 기록을 지우시겠습니까?', 'Clear all history?'),
+        {
+            modal: true,
+            detail: t(
+                'VS Code에서 저장한 기록은 삭제되고, 지금까지의 CLI·MCP 실행은 History에서 숨겨집니다. '
+                    + '실행 로그 파일(.taskhub/logs)은 삭제되지 않으며, 이후의 CLI·MCP 실행은 다시 표시됩니다.',
+                'Saved VS Code history entries are deleted, and CLI and MCP runs so far are hidden from History. '
+                    + 'Run log files (.taskhub/logs) are not deleted, and later CLI and MCP runs appear again.'
+            ),
+        },
+        clearAllLabel
+    );
+    return confirm === clearAllLabel;
 }
 
 function inputProfileErrorMessage(error: unknown): string {
@@ -10756,9 +10779,10 @@ const runLogSummaryCaches = new Map<string, RunLogSummaryCache>();
  * **신뢰한 워크스페이스에서만 읽는다.** 로그 파일은 저장소에 함께 들어올 수 있는 워크스페이스
  * 데이터라, 신뢰하지 않은 폴더가 실제로 실행되지 않은 기록을 History에 끼워 넣지 못하게 한다.
  */
-async function loadRunLogHistoryEntries(): Promise<HistoryEntry[]> {
-    if (!vscode.workspace.isTrusted) { return []; }
+async function loadRunLogHistoryEntries(): Promise<RunLogHistoryLoad> {
+    if (!vscode.workspace.isTrusted) { return { entries: [], scannedFolderUris: [] }; }
     const entries: HistoryEntry[] = [];
+    const scannedFolderUris: string[] = [];
     const folders = (vscode.workspace.workspaceFolders ?? []).filter(folder => folder.uri.scheme === 'file');
     for (const key of runLogSummaryCaches.keys()) {
         if (!folders.some(folder => folder.uri.toString() === key)) { runLogSummaryCaches.delete(key); }
@@ -10778,11 +10802,12 @@ async function loadRunLogHistoryEntries(): Promise<HistoryEntry[]> {
             outputChannel.appendLine(`[History Warning] Skipped run logs in ${folder.uri.fsPath}: ${error instanceof Error ? error.message : String(error)}`);
             continue;
         }
+        scannedFolderUris.push(key);
         for (const run of runs) {
             if (run.source !== 'extension') { entries.push(historyEntryFromRunLog(run, key)); }
         }
     }
-    return entries;
+    return { entries, scannedFolderUris };
 }
 
 function currentWorkspaceRootForRunLog(reference: HistoryRunLogReference): string | undefined {
@@ -12778,17 +12803,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vscode.window.showInformationMessage(t('기록 항목이 삭제되었습니다.', 'History item deleted.'));
     }));
 
-    context.subscriptions.push(vscode.commands.registerCommand('taskhub.clearAllHistory', async () => {
-        const clearAllLabel = t('모두 삭제', 'Clear All');
-        const confirm = await vscode.window.showWarningMessage(
-            t('모든 기록을 삭제하시겠습니까?', 'Are you sure you want to clear all history?'),
-            { modal: true },
-            clearAllLabel
-        );
-        if (confirm === clearAllLabel) {
-            historyProvider.clearAllHistory();
-            vscode.window.showInformationMessage(t('모든 기록이 삭제되었습니다.', 'All history cleared.'));
+    context.subscriptions.push(vscode.commands.registerCommand('taskhub.hideHistoryRunLog', (item?: HistoryItem) => {
+        const entry = item?.getEntry?.();
+        if (!entry || !historyProvider.hideRunLogEntry(entry)) {
+            vscode.window.showErrorMessage(t(
+                '숨길 수 있는 CLI·MCP 실행 기록이 아닙니다.',
+                'This history item is not a CLI or MCP run that can be hidden.'
+            ));
         }
+    }));
+
+    context.subscriptions.push(vscode.commands.registerCommand('taskhub.clearAllHistory', async () => {
+        if (!await confirmClearAllHistory()) {
+            return;
+        }
+        historyProvider.clearAllHistory();
+        vscode.window.showInformationMessage(t(
+            '모든 기록을 지웠습니다. 실행 로그 파일은 그대로 남아 있습니다.',
+            'All history cleared. Run log files were kept.'
+        ));
     }));
 
     context.subscriptions.push(vscode.commands.registerCommand('taskhub.toggleHistoryPanel', async () => {

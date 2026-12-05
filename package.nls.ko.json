@@ -58,6 +58,7 @@
   "cmd.viewHistoryOutput": "출력 보기",
   "cmd.viewHistoryCommand": "실행된 명령 보기",
   "cmd.deleteHistoryItem": "기록 항목 삭제",
+  "cmd.hideHistoryRunLog": "실행 기록에서 숨기기",
   "cmd.clearAllHistory": "기록 전체 삭제",
   "cmd.toggleHistoryPanel": "실행 기록 패널 표시 전환",
   "cmd.applyPreset": "프리셋 적용",

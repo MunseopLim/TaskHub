@@ -3,11 +3,16 @@ import * as vscode from 'vscode';
 import {
     buildHistoryItemAriaLabel,
     formatHistoryRunSource,
+    HISTORY_HIDDEN_RUN_LOG_LIMIT,
     historyEntryFromRunLog,
     HistoryProvider,
+    isRunLogEntryHidden,
     isRunLogHistoryEntry,
     mergeRunLogHistory,
+    normalizeRunLogVisibility,
+    pruneHiddenRunLogs,
     type HistoryEntry,
+    type RunLogHistoryLoad,
     type RunLogHistorySummary,
 } from '../providers/historyProvider';
 import { t } from '../i18n';
@@ -103,7 +108,10 @@ suite('History — CLI·MCP 실행 로그', () => {
     test('패널은 저장된 기록과 CLI 실행을 한 목록으로 보여 주고 출처를 행에 적는다', async () => {
         const provider = new HistoryProvider(makeContext(), {
             getMaxItems: () => 10,
-            loadRunLogEntries: async () => [historyEntryFromRunLog(summary({ startedAt: Date.now() }), folder)],
+            loadRunLogEntries: async () => ({
+                entries: [historyEntryFromRunLog(summary({ startedAt: Date.now() }), folder)],
+                scannedFolderUris: [folder],
+            }),
         });
         provider.addHistoryEntry(stored('ide', Date.now() - 10_000, { durationMs: 10 }));
         const items = await provider.getChildren();
@@ -132,5 +140,181 @@ suite('History — CLI·MCP 실행 로그', () => {
         assert.deepStrictEqual((await provider.getChildren()).map(item => item.getEntry().actionId), ['ide']);
         await provider.getChildren();
         assert.strictEqual(errors.length, 1);
+    });
+
+    suite('숨기기와 모두 지우기', () => {
+        const otherFolder = 'file:///workspace-b';
+
+        function run(startedAt: number, extra: Partial<RunLogHistorySummary> = {}, root = folder): HistoryEntry {
+            return historyEntryFromRunLog(summary({
+                runId: `.taskhub/logs/build-0123/${startedAt}.log`,
+                startedAt,
+                finishedAt: startedAt + 10,
+                ...extra,
+            }), root);
+        }
+
+        /** 로그 목록을 바꿔 가며 같은 provider를 다시 그리게 한다. */
+        function makeProvider(context = makeContext()) {
+            let load: RunLogHistoryLoad = { entries: [], scannedFolderUris: [folder, otherFolder] };
+            const provider = new HistoryProvider(context, {
+                getMaxItems: () => 50,
+                loadRunLogEntries: async () => load,
+            });
+            return {
+                provider,
+                context,
+                setRuns(entries: HistoryEntry[], scannedFolderUris = [folder, otherFolder]) {
+                    load = { entries, scannedFolderUris };
+                },
+                async shown(): Promise<Array<[string, number]>> {
+                    return (await provider.getChildren()).map(item => [item.getEntry().actionId, item.getEntry().timestamp]);
+                },
+            };
+        }
+
+        test('모두 지우기는 그 시각까지 시작된 실행 로그 행을 숨기고 이후 실행은 다시 보인다', async () => {
+            const harness = makeProvider();
+            const before = [
+                run(1_000),
+                run(2_000, { source: 'mcp' }),
+                run(3_000, { source: 'unknown' }),
+                run(2_500, {}, otherFolder),
+            ];
+            harness.setRuns(before);
+            harness.provider.addHistoryEntry(stored('ide', 2_200));
+            assert.strictEqual((await harness.shown()).length, 5);
+
+            harness.provider.clearAllHistory(3_000);
+            assert.deepStrictEqual(harness.provider.getHistory(), [], '저장된 확장 기록은 지금처럼 삭제된다');
+            assert.deepStrictEqual(await harness.shown(), [], '시작 시각이 지우기 시각과 같은 행까지 숨긴다');
+
+            harness.setRuns([...before, run(3_001), run(4_000, { source: 'mcp' }, otherFolder)]);
+            assert.deepStrictEqual(await harness.shown(), [['build', 4_000], ['build', 3_001]]);
+            // 새 확장 실행도 평소대로 보인다.
+            harness.provider.addHistoryEntry(stored('ide', 5_000));
+            assert.deepStrictEqual((await harness.shown()).map(([id]) => id), ['ide', 'build', 'build']);
+
+            // 다른 provider(창 다시 열기)도 같은 워크스페이스 상태를 읽는다.
+            const reopened = new HistoryProvider(harness.context, {
+                getMaxItems: () => 50,
+                loadRunLogEntries: async () => ({ entries: before, scannedFolderUris: [folder, otherFolder] }),
+            });
+            assert.deepStrictEqual((await reopened.getChildren()).map(item => item.getEntry().actionId), ['ide']);
+        });
+
+        test('모두 지우기 시각은 뒤로 가지 않는다', () => {
+            const harness = makeProvider();
+            harness.provider.clearAllHistory(5_000);
+            harness.provider.clearAllHistory(4_000);
+            assert.strictEqual(harness.provider.getRunLogVisibility().clearedAt, 5_000);
+        });
+
+        test('행 숨기기는 그 실행만 가리고 로그 목록·저장된 기록은 건드리지 않는다', async () => {
+            const harness = makeProvider();
+            const a = run(1_000);
+            const b = run(2_000, { source: 'unknown' });
+            const sameRunIdOtherFolder = run(1_000, {}, otherFolder);
+            const runs = [a, b, sameRunIdOtherFolder];
+            harness.setRuns(runs);
+            harness.provider.addHistoryEntry(stored('ide', 1_500));
+
+            assert.ok(harness.provider.hideRunLogEntry(a));
+            assert.ok(harness.provider.hideRunLogEntry(b), '출처 미확인 행도 숨길 수 있다');
+            assert.deepStrictEqual(await harness.shown(), [['ide', 1_500], ['build', 1_000]]);
+            const [remaining] = (await harness.provider.getChildren()).filter(item => item.getEntry().runLog);
+            assert.strictEqual(remaining.getEntry().runLog?.workspaceFolderUri, otherFolder,
+                '같은 상대 경로라도 다른 워크스페이스 폴더의 로그는 따로 숨긴다');
+            assert.strictEqual(runs.length, 3);
+            assert.deepStrictEqual(harness.provider.getHistory().map(entry => entry.actionId), ['ide']);
+
+            // 저장된 확장 기록은 숨기기 대상이 아니다(삭제 명령을 쓴다).
+            assert.ok(!harness.provider.hideRunLogEntry(stored('ide', 1_500)));
+            assert.ok(!harness.provider.hideRunLogEntry({ ...a, runLog: undefined }));
+            assert.strictEqual(harness.provider.getRunLogVisibility().hidden.length, 2);
+        });
+
+        test('저장된 확장 기록 삭제는 숨김 상태와 무관하게 그대로 동작한다', async () => {
+            const harness = makeProvider();
+            harness.setRuns([run(1_000)]);
+            harness.provider.addHistoryEntry(stored('keep', 3_000));
+            harness.provider.addHistoryEntry(stored('drop', 2_000));
+            harness.provider.deleteHistoryItem(stored('drop', 2_000));
+            assert.deepStrictEqual(harness.provider.getHistory().map(entry => entry.actionId), ['keep']);
+            assert.deepStrictEqual(await harness.shown(), [['keep', 3_000], ['build', 1_000]]);
+            assert.deepStrictEqual(harness.provider.getRunLogVisibility(), { hidden: [] });
+        });
+
+        test('숨김 목록은 사라진 로그를 정리하되 읽지 못했거나 닫힌 폴더의 항목은 남긴다', async () => {
+            const harness = makeProvider();
+            const a = run(1_000);
+            const b = run(2_000);
+            const c = run(3_000, {}, otherFolder);
+            harness.setRuns([a, b, c]);
+            for (const entry of [a, b, c]) { harness.provider.hideRunLogEntry(entry); }
+
+            // b의 로그가 회전으로 지워졌고 otherFolder는 이번에 읽지 못했다.
+            harness.setRuns([a], [folder]);
+            await harness.shown();
+            assert.deepStrictEqual(
+                harness.provider.getRunLogVisibility().hidden.map(item => [item.workspaceFolderUri, item.timestamp]),
+                [[folder, 1_000], [otherFolder, 3_000]]
+            );
+
+            // 로그를 읽지 못하면 아무것도 정리하지 않는다.
+            const failing = new HistoryProvider(harness.context, {
+                loadRunLogEntries: () => Promise.reject(new Error('EACCES')),
+                onRunLogLoadError: () => undefined,
+            });
+            await failing.getChildren();
+            assert.strictEqual(harness.provider.getRunLogVisibility().hidden.length, 2);
+
+            // 모두 지우기가 덮는 개별 항목은 비운다.
+            harness.provider.clearAllHistory(5_000);
+            assert.deepStrictEqual(harness.provider.getRunLogVisibility(), { clearedAt: 5_000, hidden: [] });
+        });
+
+        test('숨김 목록은 상한을 넘지 않고 먼저 숨긴 항목부터 버린다', () => {
+            const many = Array.from({ length: HISTORY_HIDDEN_RUN_LOG_LIMIT + 5 }, (_, index) => ({
+                workspaceFolderUri: folder,
+                relativePath: `.taskhub/logs/b/${index}.log`,
+                timestamp: 10_000 - index,
+            }));
+            const pruned = pruneHiddenRunLogs({ hidden: many });
+            assert.strictEqual(pruned.hidden.length, HISTORY_HIDDEN_RUN_LOG_LIMIT);
+            assert.strictEqual(pruned.hidden[0].relativePath, '.taskhub/logs/b/5.log');
+            assert.strictEqual(pruned.hidden.at(-1)?.relativePath, `.taskhub/logs/b/${HISTORY_HIDDEN_RUN_LOG_LIMIT + 4}.log`,
+                '방금 숨긴 항목은 시작 시각이 오래돼도 남는다');
+            // 같은 로그를 두 번 숨겨도 한 번만 센다.
+            assert.strictEqual(pruneHiddenRunLogs({ hidden: [many[0], many[0]] }).hidden.length, 1);
+        });
+
+        test('provider로 상한을 넘겨 숨겨도 목록은 상한에 머문다', () => {
+            const harness = makeProvider();
+            for (let index = 0; index < HISTORY_HIDDEN_RUN_LOG_LIMIT + 3; index++) {
+                harness.provider.hideRunLogEntry(run(index + 1));
+            }
+            const hidden = harness.provider.getRunLogVisibility().hidden;
+            assert.strictEqual(hidden.length, HISTORY_HIDDEN_RUN_LOG_LIMIT);
+            assert.strictEqual(hidden.at(-1)?.timestamp, HISTORY_HIDDEN_RUN_LOG_LIMIT + 3);
+        });
+
+        test('손상된 저장값은 맞는 항목만 읽고, 확장 기록에는 숨김 규칙을 적용하지 않는다', () => {
+            const visibility = normalizeRunLogVisibility({
+                clearedAt: 'yesterday',
+                hidden: [
+                    null,
+                    { workspaceFolderUri: folder, relativePath: 'x.log' },
+                    { workspaceFolderUri: folder, relativePath: 'ok.log', timestamp: 7 },
+                ],
+            });
+            assert.deepStrictEqual(visibility, { hidden: [{ workspaceFolderUri: folder, relativePath: 'ok.log', timestamp: 7 }] });
+            assert.deepStrictEqual(normalizeRunLogVisibility(undefined), { hidden: [] });
+            const cleared = { clearedAt: 10, hidden: [] };
+            assert.ok(isRunLogEntryHidden(run(5), cleared));
+            assert.ok(!isRunLogEntryHidden(stored('ide', 5), cleared));
+            assert.ok(!isRunLogEntryHidden(run(5, { source: 'extension' }), cleared),
+                '확장 출처 로그는 History 항목과 합쳐지므로 숨김 대상이 아니다');
+        });
     });
 });
