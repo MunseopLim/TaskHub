@@ -204,6 +204,10 @@ export type VersionProbe = (command: string) => Promise<VersionProbeResult>;
 /**
  * `<command> --version`. Windows에서는 액션 실행처럼 셸을 거쳐 `.bat`/`.cmd` shim(pyenv-win 등)도
  * 찾는다. 명령은 번들 예제의 고정 문자열이므로 셸 해석에 사용자 입력이 섞이지 않는다.
+ *
+ * cmd.exe는 없는 명령도 종료 코드 1로 끝내므로 실행 결과만으로는 미설치를 가릴 수 없다. 그래서
+ * Windows에서는 먼저 `where.exe`로 PATH·PATHEXT를 찾고, 못 찾으면(종료 코드 1) 미설치로 돌려준다.
+ * `where.exe` 자체를 실행할 수 없으면 그 판단 없이 셸 실행으로 넘어간다.
  */
 export const defaultVersionProbe: VersionProbe = command => new Promise(resolve => {
     const callback = (error: Error | null, stdout: string | Buffer, stderr: string | Buffer) => resolve({
@@ -213,7 +217,17 @@ export const defaultVersionProbe: VersionProbe = command => new Promise(resolve 
     });
     const options = { timeout: 5000, windowsHide: true, encoding: 'utf8' as const };
     if (process.platform === 'win32') {
-        execFile(`${command} --version`, { ...options, shell: true }, callback);
+        execFile('where.exe', [command], options, whereError => {
+            if (((whereError as NodeJS.ErrnoException | null)?.code as unknown) === 1) {
+                resolve({
+                    error: Object.assign(new Error(`${command} was not found on PATH`), { code: 'ENOENT' }),
+                    stdout: '',
+                    stderr: '',
+                });
+                return;
+            }
+            execFile(`${command} --version`, { ...options, shell: true }, callback);
+        });
     } else {
         execFile(command, ['--version'], options, callback);
     }
