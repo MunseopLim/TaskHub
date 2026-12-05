@@ -216,6 +216,108 @@ function runLogKey(reference: HistoryRunLogReference): string {
     return `${reference.workspaceFolderUri}\0${reference.relativePath}`;
 }
 
+/** `loadRunLogEntries`가 돌려주는 결과. 숨김 목록 정리는 끝까지 읽은 폴더에서만 한다. */
+export interface RunLogHistoryLoad {
+    entries: HistoryEntry[];
+    /**
+     * 로그 폴더를 끝까지 읽은 워크스페이스 폴더의 URI(`HistoryRunLogReference.workspaceFolderUri`와 같은 표기).
+     * 읽지 못했거나 닫혀 있는 폴더의 숨김 항목은 로그가 남아 있는지 알 수 없으므로 정리하지 않는다.
+     */
+    scannedFolderUris: string[];
+}
+
+/** 개별로 숨긴 실행 로그. 시작 시각은 '모두 지우기' 시각과 비교하는 데 쓴다. */
+export interface HiddenRunLog extends HistoryRunLogReference {
+    timestamp: number;
+}
+
+/**
+ * CLI·MCP·출처 미확인 실행 로그 행의 숨김 상태. 워크스페이스 단위로 workspaceState에 저장하며
+ * 로그 파일 자체는 건드리지 않는다.
+ */
+export interface HistoryRunLogVisibility {
+    /** '모두 지우기'를 실행한 시각. 이 시각까지 시작된 실행 로그 행은 모든 워크스페이스 폴더에서 숨긴다. */
+    clearedAt?: number;
+    /** 행 우클릭 '숨기기'로 숨긴 로그. */
+    hidden: HiddenRunLog[];
+}
+
+/**
+ * 개별 숨김 목록 상한. 로그 회전 기본값(폴더당 100개)보다 넉넉하게 두되, 닫힌 폴더처럼 존재 여부로
+ * 정리할 수 없는 항목이 workspaceState에 끝없이 쌓이지 않게 한다. 넘치면 먼저 숨긴 항목부터 버린다.
+ */
+export const HISTORY_HIDDEN_RUN_LOG_LIMIT = 500;
+
+/** workspaceState에서 읽은 값을 검증한다. 형식이 맞지 않는 항목은 버린다. */
+export function normalizeRunLogVisibility(value: unknown): HistoryRunLogVisibility {
+    const record = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+    const clearedAt = typeof record.clearedAt === 'number' && Number.isFinite(record.clearedAt)
+        ? record.clearedAt
+        : undefined;
+    const hidden: HiddenRunLog[] = [];
+    if (Array.isArray(record.hidden)) {
+        for (const item of record.hidden) {
+            const candidate = item && typeof item === 'object' ? item as Record<string, unknown> : {};
+            if (typeof candidate.workspaceFolderUri === 'string'
+                && typeof candidate.relativePath === 'string'
+                && typeof candidate.timestamp === 'number'
+                && Number.isFinite(candidate.timestamp)) {
+                hidden.push({
+                    workspaceFolderUri: candidate.workspaceFolderUri,
+                    relativePath: candidate.relativePath,
+                    timestamp: candidate.timestamp,
+                });
+            }
+        }
+    }
+    return clearedAt === undefined ? { hidden } : { clearedAt, hidden };
+}
+
+/** 실행 로그 행이 '모두 지우기' 또는 개별 숨기기로 가려졌는지. 저장된 확장 기록은 대상이 아니다. */
+export function isRunLogEntryHidden(entry: HistoryEntry, visibility: HistoryRunLogVisibility): boolean {
+    if (!isRunLogHistoryEntry(entry)) { return false; }
+    if (visibility.clearedAt !== undefined && entry.timestamp <= visibility.clearedAt) { return true; }
+    if (!entry.runLog) { return false; }
+    const key = runLogKey(entry.runLog);
+    return visibility.hidden.some(item => runLogKey(item) === key);
+}
+
+/**
+ * 개별 숨김 목록을 정리한다. '모두 지우기'가 이미 가리는 항목, 끝까지 읽은 폴더에 더 이상 없는 로그,
+ * 같은 로그의 중복을 지우고 상한을 넘으면 먼저 숨긴 것부터 버린다.
+ */
+export function pruneHiddenRunLogs(
+    visibility: HistoryRunLogVisibility,
+    load?: RunLogHistoryLoad,
+    limit = HISTORY_HIDDEN_RUN_LOG_LIMIT
+): HistoryRunLogVisibility {
+    const scanned = new Set(load?.scannedFolderUris ?? []);
+    const existing = new Set<string>();
+    for (const entry of load?.entries ?? []) {
+        if (entry.runLog) { existing.add(runLogKey(entry.runLog)); }
+    }
+    const seen = new Set<string>();
+    const hidden = visibility.hidden
+        .filter(item => {
+            const key = runLogKey(item);
+            if (seen.has(key)) { return false; }
+            seen.add(key);
+            if (visibility.clearedAt !== undefined && item.timestamp <= visibility.clearedAt) { return false; }
+            return !scanned.has(item.workspaceFolderUri) || existing.has(key);
+        });
+    // 목록은 숨긴 순서대로다. 방금 숨긴 행이 상한 때문에 바로 다시 보이지 않도록 먼저 숨긴 것부터 버린다.
+    const max = Math.max(0, Math.floor(limit));
+    hidden.splice(0, Math.max(0, hidden.length - max));
+    return visibility.clearedAt === undefined ? { hidden } : { clearedAt: visibility.clearedAt, hidden };
+}
+
+function sameRunLogVisibility(a: HistoryRunLogVisibility, b: HistoryRunLogVisibility): boolean {
+    return a.clearedAt === b.clearedAt
+        && a.hidden.length === b.hidden.length
+        && a.hidden.every((item, index) =>
+            runLogKey(item) === runLogKey(b.hidden[index]) && item.timestamp === b.hidden[index].timestamp);
+}
+
 /**
  * 저장된 History와 실행 로그에서 읽은 항목을 한 목록으로 합친다.
  *
@@ -670,7 +772,7 @@ export class HistoryItem extends vscode.TreeItem {
         if (entry.output) { flags.push('output'); }
         if (hasCommands) { flags.push('commands'); }
         const fromRunLog = isRunLogHistoryEntry(entry);
-        // 실행 로그에서 읽은 행은 저장된 History가 아니므로 삭제 메뉴가 없다. 보고서와 다시 실행만 제공한다.
+        // 실행 로그에서 읽은 행은 저장된 History가 아니므로 삭제 메뉴가 없다. 보고서·다시 실행·숨기기만 제공한다.
         const baseContext = isToolEntry ? 'historyToolItem' : fromRunLog ? 'historyRunLogItem' : 'historyItem';
         this.contextValue = flags.length > 0 ? `${baseContext}.${flags.join('.')}` : baseContext;
 
@@ -771,7 +873,10 @@ export class HistoryProvider implements vscode.TreeDataProvider<HistoryItem>, vs
     readonly onDidChangeTreeData: vscode.Event<HistoryItem | undefined | null | void> = this._onDidChangeTreeData.event;
     public view: vscode.TreeView<HistoryItem> | undefined;
     private historyKey = 'taskhub.actionHistory';
+    /** CLI·MCP 실행 로그 행의 숨김 상태(`HistoryRunLogVisibility`). */
+    private runLogVisibilityKey = 'taskhub.historyRunLogVisibility';
     private saveErrorReported = false;
+    private visibilitySaveErrorReported = false;
 
     /** 마지막으로 그린 행 수. 실행 로그에서 읽은 행이 있으면 저장된 항목 수와 다르다. */
     private displayedCount: number | undefined;
@@ -782,7 +887,7 @@ export class HistoryProvider implements vscode.TreeDataProvider<HistoryItem>, vs
         private readonly options: {
             getMaxItems?: () => number;
             /** 워크스페이스 실행 로그에서 CLI·MCP 실행을 읽는다. 없으면 저장된 History만 보인다. */
-            loadRunLogEntries?: () => Promise<HistoryEntry[]>;
+            loadRunLogEntries?: () => Promise<RunLogHistoryLoad>;
             onRunLogLoadError?: (error: unknown) => void;
         } = {}
     ) {}
@@ -822,9 +927,9 @@ export class HistoryProvider implements vscode.TreeDataProvider<HistoryItem>, vs
     async getDisplayedHistory(): Promise<HistoryEntry[]> {
         const stored = this.getHistory();
         if (!this.options.loadRunLogEntries) { return stored; }
-        let fromLogs: HistoryEntry[];
+        let load: RunLogHistoryLoad;
         try {
-            fromLogs = await this.options.loadRunLogEntries();
+            load = await this.options.loadRunLogEntries();
         } catch (error) {
             // 로그 폴더 하나를 읽지 못해도 저장된 History는 그대로 보여야 한다.
             if (!this.runLogLoadErrorReported) {
@@ -833,11 +938,58 @@ export class HistoryProvider implements vscode.TreeDataProvider<HistoryItem>, vs
             }
             return stored;
         }
-        return mergeRunLogHistory(stored, fromLogs, this.getMaxItems());
+        // 로그를 읽는 동안 숨기기·모두 지우기가 있었을 수 있으므로 숨김 상태는 읽기가 끝난 뒤에 가져온다.
+        const visibility = this.getRunLogVisibility();
+        const pruned = pruneHiddenRunLogs(visibility, load);
+        if (!sameRunLogVisibility(visibility, pruned)) {
+            // 정리는 다음 표시 때 다시 시도되므로 저장 실패를 알리지 않는다.
+            void this.saveRunLogVisibility(pruned, false);
+        }
+        const fromLogs = load.entries.filter(entry => !isRunLogEntryHidden(entry, pruned));
+        return mergeRunLogHistory(this.getHistory(), fromLogs, this.getMaxItems());
     }
 
     getHistory(): HistoryEntry[] {
         return this.context.workspaceState.get<HistoryEntry[]>(this.historyKey, []);
+    }
+
+    /** CLI·MCP 실행 로그 행의 숨김 상태. 저장된 값이 손상됐으면 맞는 항목만 읽는다. */
+    getRunLogVisibility(): HistoryRunLogVisibility {
+        return normalizeRunLogVisibility(this.context.workspaceState.get<unknown>(this.runLogVisibilityKey));
+    }
+
+    private async saveRunLogVisibility(visibility: HistoryRunLogVisibility, reportErrors = true): Promise<void> {
+        try {
+            await this.context.workspaceState.update(this.runLogVisibilityKey, visibility);
+        } catch {
+            if (reportErrors && !this.visibilitySaveErrorReported) {
+                this.visibilitySaveErrorReported = true;
+                void vscode.window.showWarningMessage(t(
+                    '숨긴 실행 기록을 저장하지 못했습니다. 창을 다시 열면 숨긴 CLI·MCP 실행이 다시 보일 수 있습니다.',
+                    'Could not save hidden history rows. Hidden CLI and MCP runs may reappear when the window is reopened.'
+                ));
+            }
+        }
+    }
+
+    /**
+     * 실행 로그에서 읽은 행 하나를 History에서 숨긴다. 로그 파일은 남는다.
+     * 저장된 확장 기록이나 로그 참조가 없는 항목이면 아무것도 하지 않고 false를 돌려준다.
+     */
+    hideRunLogEntry(entry: HistoryEntry): boolean {
+        if (!isRunLogHistoryEntry(entry) || !entry.runLog) { return false; }
+        const visibility = this.getRunLogVisibility();
+        const next = pruneHiddenRunLogs({
+            ...visibility,
+            hidden: [...visibility.hidden, {
+                workspaceFolderUri: entry.runLog.workspaceFolderUri,
+                relativePath: entry.runLog.relativePath,
+                timestamp: entry.timestamp,
+            }],
+        });
+        void this.saveRunLogVisibility(next);
+        this.refresh();
+        return true;
     }
 
     /**
@@ -1010,8 +1162,15 @@ export class HistoryProvider implements vscode.TreeDataProvider<HistoryItem>, vs
         }
     }
 
-    clearAllHistory(): void {
+    /**
+     * 저장된 기록을 지우고, 지금까지 시작된 CLI·MCP·출처 미확인 실행 로그 행을 숨긴다.
+     * 로그 파일은 지우지 않으며 이후에 시작된 실행은 다시 보인다. 개별 숨김 목록은 이 시각이 모두 덮으므로 비운다.
+     */
+    clearAllHistory(now: number = Date.now()): void {
         void this.saveHistory([]);
+        const visibility = this.getRunLogVisibility();
+        const clearedAt = Math.max(visibility.clearedAt ?? now, now);
+        void this.saveRunLogVisibility(pruneHiddenRunLogs({ clearedAt, hidden: visibility.hidden }));
         this.refresh();
     }
 

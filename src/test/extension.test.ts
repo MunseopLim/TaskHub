@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import { t } from '../i18n';
 import { windowsPowerShellPath } from '../processEnvironment';
 import * as vscode from 'vscode';
 import {
@@ -40,6 +41,7 @@ import {
 	removeLinkByIdentity,
 	addFavoriteEntry,
 	confirmDeleteHistoryItem,
+	confirmClearAllHistory,
 	confirmApplyPresetBackup,
 	confirmSavePresetOverwrite,
 	getCommandString,
@@ -3949,6 +3951,38 @@ suite('Extension Test Suite', () => {
 		});
 	});
 
+	suite('confirmClearAllHistory', () => {
+		test('모달로 묻고 로그 파일은 남는다는 사실을 본문에 밝힌다', async () => {
+			const original = vscode.window.showWarningMessage;
+			let captured: any[] = [];
+			(vscode.window as any).showWarningMessage = async (...args: any[]) => {
+				captured = args;
+				return undefined;
+			};
+			try {
+				assert.strictEqual(await confirmClearAllHistory(), false, '닫으면 지우지 않는다');
+				const options = captured[1];
+				assert.strictEqual(options?.modal, true);
+				const detail = String(options?.detail ?? '');
+				assert.ok(detail.includes('.taskhub/logs'), `로그 파일 위치가 안내되지 않았다: ${detail}`);
+				assert.ok(detail.includes(t('삭제되지 않으며', 'are not deleted')), `로그 파일 보존이 안내되지 않았다: ${detail}`);
+				assert.strictEqual(captured[2], t('모두 지우기', 'Clear All'));
+			} finally {
+				(vscode.window as any).showWarningMessage = original;
+			}
+		});
+
+		test('확인 버튼을 누를 때만 지운다', async () => {
+			const original = vscode.window.showWarningMessage;
+			(vscode.window as any).showWarningMessage = async (...args: any[]) => args[2];
+			try {
+				assert.strictEqual(await confirmClearAllHistory(), true);
+			} finally {
+				(vscode.window as any).showWarningMessage = original;
+			}
+		});
+	});
+
 	suite('confirmApplyPresetBackup', () => {
 		test('returns "cancel" when user dismisses', async () => {
 			const original = vscode.window.showWarningMessage;
@@ -4949,6 +4983,35 @@ suite('Extension Test Suite', () => {
 			assert.ok(!commands.has('taskhub.deleteHistoryItem'), '실행 로그 행에 기록 삭제 메뉴가 붙었다');
 			assert.ok(commands.has('taskhub.viewActionRunReport'));
 			assert.ok(commands.has('taskhub.rerunFromHistory'));
+		});
+
+		test('CLI·MCP 실행 행에만 숨기기 메뉴를 우클릭으로 두고 팔레트에서는 감춘다', () => {
+			const root = path.resolve(__dirname, '..', '..');
+			const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf-8'));
+			const command = manifest.contributes.commands.find((m: any) => m.command === 'taskhub.hideHistoryRunLog');
+			assert.ok(command, '숨기기 명령이 등록되지 않았다');
+			assert.strictEqual(command.title, '%cmd.hideHistoryRunLog%');
+			for (const bundle of ['package.nls.json', 'package.nls.ko.json']) {
+				const strings = JSON.parse(fs.readFileSync(path.join(root, bundle), 'utf-8'));
+				assert.ok(strings['cmd.hideHistoryRunLog'], `${bundle}에 숨기기 제목이 없다`);
+			}
+			assert.ok(manifest.contributes.menus.commandPalette.some((m: any) =>
+				m.command === 'taskhub.hideHistoryRunLog' && m.when === 'false'), '행 인자 없이 팔레트에서 실행된다');
+
+			const entries = manifest.contributes.menus['view/item/context']
+				.filter((m: any) => m.command === 'taskhub.hideHistoryRunLog');
+			assert.strictEqual(entries.length, 1, '숨기기는 우클릭 메뉴 하나에만 둔다');
+			assert.ok(String(entries[0].group).startsWith('context'), '숨기기가 인라인 버튼이 됐다');
+			assert.ok(entries[0].when.includes('view == mainView.history'));
+			const match = new RegExp(/viewItem =~ \/(.+)\//.exec(entries[0].when)![1]);
+			assert.ok(match.test('historyRunLogItem'));
+			for (const stored of ['historyItem', 'historyItem.inputs.output', 'historyToolItem']) {
+				assert.ok(!match.test(stored), `저장된 기록(${stored})에 숨기기 메뉴가 붙었다`);
+			}
+			// 기존 삭제 메뉴는 실행 로그 행에 붙이지 않는다.
+			const del = manifest.contributes.menus['view/item/context']
+				.find((m: any) => m.command === 'taskhub.deleteHistoryItem');
+			assert.ok(!new RegExp(/viewItem =~ \/(.+)\//.exec(del.when)![1]).test('historyRunLogItem'));
 		});
 
 		test('IT-190a: 재실행은 행 클릭이 아니라 명시적 인라인·우클릭 명령으로 제공한다', () => {

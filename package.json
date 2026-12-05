@@ -4,7 +4,7 @@
   "description": "%extension.description%",
   "icon": "media/h_icon.png",
   "publisher": "Munseop",
-  "version": "0.9.18",
+  "version": "0.9.19",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -698,6 +698,12 @@
         "icon": "$(trash)"
       },
       {
+        "command": "taskhub.hideHistoryRunLog",
+        "title": "%cmd.hideHistoryRunLog%",
+        "category": "TaskHub",
+        "icon": "$(eye-closed)"
+      },
+      {
         "command": "taskhub.clearAllHistory",
         "title": "%cmd.clearAllHistory%",
         "category": "TaskHub",
@@ -1048,6 +1054,10 @@
         },
         {
           "command": "taskhub.deleteHistoryItem",
+          "when": "false"
+        },
+        {
+          "command": "taskhub.hideHistoryRunLog",
           "when": "false"
         },
         {
@@ -1440,6 +1450,11 @@
         {
           "command": "taskhub.deleteHistoryItem",
           "when": "view == mainView.history && viewItem =~ /^(historyItem|historyToolItem)/",
+          "group": "context_delete@9"
+        },
+        {
+          "command": "taskhub.hideHistoryRunLog",
+          "when": "view == mainView.history && viewItem =~ /^historyRunLogItem/",
           "group": "context_delete@9"
         },
         {
