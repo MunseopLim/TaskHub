@@ -2914,7 +2914,8 @@ suite('JsonEditorUtils Test Suite', () => {
             for (const arg of [{ resourceUri: vscode.Uri.file(filePath) }, [vscode.Uri.file(filePath)]]) {
                 installPanel();
                 await openJsonEditorFromUri(makeContext(), arg);
-                assert.strictEqual(jsonPanelRegistry.getFilePath(), filePath);
+                // Uri 로 받은 경로는 Uri.fsPath 형태(Windows 드라이브 소문자)로 열린다.
+                assert.strictEqual(jsonPanelRegistry.getFilePath(), vscode.Uri.file(filePath).fsPath);
                 jsonPanelRegistry.clear();
             }
         });

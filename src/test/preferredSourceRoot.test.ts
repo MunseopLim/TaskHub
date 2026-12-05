@@ -54,7 +54,8 @@ suite('Preferred source root', () => {
     let shared: string;
 
     setup(() => {
-        tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'taskhub-srcroot-')));
+        // VS Code 의 Uri.fsPath 는 Windows 드라이브 문자를 소문자로 돌려준다. 기대값도 같은 형태로 만든다.
+        tmp = vscode.Uri.file(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'taskhub-srcroot-')))).fsPath;
         workspaceA = path.join(tmp, 'app');
         workspaceB = path.join(tmp, 'sdk');
         shared = path.join(tmp, 'shared-build');
