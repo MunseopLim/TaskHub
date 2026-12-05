@@ -2,10 +2,11 @@ name: Weekly review auto-merge
 
 # 주간 리뷰 예약 작업이 여는 PR(claude/weekly-review/* 브랜치)만 다룬다.
 # 바뀐 파일이 모두 문서·테스트이면 auto-merge(squash)를 켜고, 하나라도 벗어나면 끈다.
+# 판정 규칙은 .github/scripts/weekly-review-gate.cjs 에 있고 src/test/weeklyReviewGate.test.ts 가 고정한다.
 # 실제 병합은 ruleset의 필수 체크가 모두 통과한 뒤 GitHub이 한다.
 #
 # pull_request_target은 base 브랜치(main)의 이 파일로 실행되므로 PR이 자기 판정 규칙을 바꿀 수 없다.
-# PR 코드를 checkout하거나 실행하지 않는다. gh로 PR 메타데이터만 읽는다.
+# PR 코드를 checkout하거나 실행하지 않는다. base 커밋의 판정 스크립트와 gh로 읽은 PR 메타데이터만 쓴다.
 
 on:
   pull_request_target:
@@ -29,6 +30,13 @@ jobs:
       contents: write
       pull-requests: write
     steps:
+      # base 브랜치(main)의 판정 스크립트만 쓴다. PR head는 checkout하지 않는다.
+      - name: Checkout base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
       - name: Enable auto-merge only for docs and tests
         env:
           GH_TOKEN: ${{ github.token }}
@@ -38,23 +46,16 @@ jobs:
           DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           set -euo pipefail
-          files="$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename')"
-          listed="$(printf '%s\n' "$files" | grep -c . || true)"
-          # 허용: docs/**, src/test/**, 저장소 루트의 *.md(CHANGELOG.md 제외 — 업데이트 안내의 원본)
-          outside="$(printf '%s\n' "$files" | grep . | awk '
-            /^docs\// { next }
-            /^src\/test\// { next }
-            /^[^\/]+\.md$/ && $0 != "CHANGELOG.md" { next }
-            { print }
-          ' || true)"
-          if [ "$DRAFT" = "true" ] || [ "$listed" != "$CHANGED" ] || [ -n "$outside" ]; then
-            echo "Auto-merge off: draft=$DRAFT, listed=$listed/$CHANGED files."
-            if [ -n "$outside" ]; then
-              echo "Files outside docs and tests:"
-              printf '%s\n' "$outside" | sed 's/^/  /'
-            fi
+          # 판정 중 오류가 나면 이전 실행이 켜 둔 auto-merge도 끈다.
+          trap 'gh pr merge "$PR" --repo "$REPO" --disable-auto || true' ERR
+          decision="$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[]' \
+            | node .github/scripts/weekly-review-gate.cjs --changed-files "$CHANGED" --draft "$DRAFT")"
+          echo "$decision"
+          if [ "$(printf '%s' "$decision" | jq -r '.autoMerge')" != "true" ]; then
+            echo "Auto-merge off: $(printf '%s' "$decision" | jq -r '.reasons | join("; ")')"
+            printf '%s' "$decision" | jq -r '.outside[] | "  " + .'
             gh pr merge "$PR" --repo "$REPO" --disable-auto || true
             exit 0
           fi
-          echo "Only docs and tests changed ($listed files). Enabling auto-merge (squash)."
+          echo "Only docs and tests changed. Enabling auto-merge (squash)."
           gh pr merge "$PR" --repo "$REPO" --auto --squash
