@@ -1422,7 +1422,7 @@ GNU Arm toolchain(`arm-none-eabi-*`)의 binutils를 `fileDialog`·`inputBox`·`c
 | `arm.addr2line` | `arm-none-eabi-addr2line -e ${elf.path} --functions --demangle --inlines --pretty-print ${address}` | PC 등 코드 주소의 함수명·소스 위치 |
 | `arm.objdump.range` | `arm-none-eabi-objdump --disassemble --demangle --line-numbers --start-address=${start} --stop-address=${stop} ${elf.path}` | 지정한 주소 범위의 disassembly |
 
-`arm.addr2line` 전체 정의입니다. 다른 액션도 ELF 선택 → 주소 입력 → 명령 순서로 같습니다.
+`arm.addr2line` 전체 정의입니다. 다른 액션도 `fileDialog`로 ELF를 고른 뒤 `command`를 실행하는 같은 구조이며, 입력은 액션마다 다릅니다(`arm.size`·`arm.nm.sizeSort`는 ELF만, `arm.objdump.range`는 `start`·`stop` 주소).
 
 ```json
 {
