@@ -84,11 +84,15 @@ npm run test:cli-package
 6. **변경 유형별 문서 동반 갱신**: 아래 [변경 유형별 체크리스트](#변경-유형별-체크리스트)를 따라 같은 커밋/PR에 필요한 문서가 모두 포함되었는지 확인한다.
 7. **검증 결과 구분**: 로컬 OS·Node.js 버전·수행한 검사·결과를 기록하고, 실행하지 못한 검사는 항목과 이유를 명시한다. 실제 GitHub 결과를 보고할 때는 해당 커밋과 실행/job을 확인한다. 로컬 통과만으로 GitHub CI나 Windows 검사가 통과했다고 보고하지 않는다.
 
-#### 로컬 pre-commit hook
+#### 로컬 Git hook
 
 [.githooks/pre-commit](.githooks/pre-commit)은 커밋할 때마다 빠르게 끝나는 검사인 `check-version`·`check-types`·`lint`를 실행하고, 하나라도 실패하면 커밋을 중단한다. 저장소를 받은 뒤 한 번 `npm run hooks:install`(`git config core.hooksPath .githooks`)로 켠다. Windows에서는 Git for Windows의 sh로 실행된다.
 
 이 hook은 위 체크리스트를 대신하지 않는다. 수 분이 걸리는 `npm run test` 전체와 `npm run package`는 hook에 넣지 않았으므로 체크리스트대로 직접 통과시킨다. hook을 한 번 건너뛰어야 할 때만 `git commit --no-verify`를 쓰고, 건너뛴 검사는 커밋 전에 따로 실행한다.
+
+[.githooks/commit-msg](.githooks/commit-msg)는 커밋 메시지에 Co-Authored-By, `[claude]`, `Generated with Claude Code` 같은 AI 도구 서명이 있으면 커밋을 중단한다([커밋 메시지 규칙](AGENTS.md#커밋-메시지)). 같은 `npm run hooks:install`로 켜진다. `git commit -v`가 붙이는 scissors 줄 아래의 diff와 주석 줄은 메시지가 아니므로 검사하지 않는다. [.gitattributes](.gitattributes)가 `.githooks/`를 LF로 고정해 Windows 체크아웃에서도 sh가 실행할 수 있다.
+
+Claude Code는 저장소의 [.claude/settings.json](.claude/settings.json)을 읽는다. `attribution`을 비워 서명을 붙이지 않고, PreToolUse hook([.claude/hooks/block-ai-attribution.cjs](.claude/hooks/block-ai-attribution.cjs))이 `git commit`·`gh pr create`·`gh pr edit`·`gh pr merge`로 시작하는 명령과 `-F`·`--file`·`--body-file`로 넘긴 파일에서 같은 서명을 찾으면 실행 전에 막는다. `gh pr merge --squash`의 메시지는 GitHub에서 만들어져 commit-msg를 거치지 않으므로 이 hook만 막는다. 판정은 [attributionHooks.test.ts](src/test/attributionHooks.test.ts)가 검증한다. 개인 설정은 추적하지 않는 `.claude/settings.local.json`에 둔다.
 
 검증을 위해 원격 실행을 만드는 푸시·태그 게시·릴리스 생성은 별도 권한이 필요한 작업이다.
 커밋과 푸시의 허용 범위는 [Git 커밋과 푸시 권한](AGENTS.md#git-커밋과-푸시-권한)을 따른다.

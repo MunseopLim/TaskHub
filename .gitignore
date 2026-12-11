@@ -19,7 +19,9 @@ coverage/
 .idea/
 
 # Local assistant settings
-.claude/
+.claude/*
+!.claude/settings.json
+!.claude/hooks/
 
 # Environment/local configuration
 .env
