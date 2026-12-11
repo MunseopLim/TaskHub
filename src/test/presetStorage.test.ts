@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { BUNDLED_PRESET_FILES, MIGRATED_LEGACY_PRESETS_KEY, buildActionCommandId, discoverPresets, migrateLegacyExtensionPresets, personalPresetsDir, presetNameKey, presetSourceKey } from '../extension';
+import { BUNDLED_PRESET_FILES, MIGRATED_LEGACY_PRESETS_KEY, discoverPresets, migrateLegacyExtensionPresets, personalPresetsDir, presetNameKey, presetSourceKey } from '../extension';
 
 /** 개인 프리셋을 설치 경로가 아닌 사용자 저장소에 두는지 (R09). */
 suite('개인 프리셋 저장소 이관', () => {
@@ -360,91 +360,5 @@ suite('개인 프리셋 저장소 이관', () => {
             '이관한 원본 대신 개인 사본을, 실패한 파일은 설치 폴더에서 찾는다');
         fs.rmSync(path.join(personalDir, 'preset-personal.json'));
         assert.deepStrictEqual(sources(), ['extension:example', 'extension:notyet'], '지운 개인 프리셋이 설치 폴더 원본으로 되살아나면 안 된다');
-    });
-});
-
-/**
- * 선택한 프리셋 파일을 고치면 실제 확장이 동적 명령을 다시 등록하는지 (R05).
- * 테스트 워크스페이스(`schema/`)에 프리셋을 만들고 실제 FileSystemWatcher 경로를 탄다.
- */
-suite('선택한 프리셋 파일 감시', function () {
-    // 감시 준비(최대 8초)와 명령 대기 네 번(각 최대 15초)을 합친 시간
-    this.timeout(75000);
-    const presetName = 'watch-regression';
-
-    function presetActions(id: string): unknown[] {
-        return [{ id, title: id, action: { description: id, tasks: [{ id: 'run', type: 'shell', command: 'echo' }] } }];
-    }
-
-    async function waitForCommand(commandId: string, present: boolean): Promise<void> {
-        const deadline = Date.now() + 15000;
-        while (Date.now() < deadline) {
-            const commands = await vscode.commands.getCommands(true);
-            if (commands.includes(commandId) === present) { return; }
-            await new Promise(resolve => setTimeout(resolve, 200));
-        }
-        assert.fail(`${commandId} 가 ${present ? '등록' : '해제'}되지 않았다`);
-    }
-
-    /**
-     * 테스트가 방금 만든 폴더를 파일 감시가 아직 붙잡지 못했으면 그 안의 변경 이벤트가 오지 않는다
-     * (VS Code 1.150 Linux에서 간헐 실패). 같은 확장 호스트의 감시자로 폴더 안 이벤트가 실제로
-     * 들어오는지 확인한 뒤 진행한다. 탐침 파일 이름은 preset-*.json 패턴에 걸리지 않는다.
-     */
-    async function waitForWatcherReady(folder: vscode.WorkspaceFolder, dir: string): Promise<void> {
-        const relativeDir = path.relative(folder.uri.fsPath, dir).split(path.sep).join('/');
-        const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, `${relativeDir}/watch-probe-*.tmp`));
-        let seen = false;
-        const mark = () => { seen = true; };
-        const subscriptions = [watcher.onDidCreate(mark), watcher.onDidChange(mark)];
-        const probes: string[] = [];
-        try {
-            const deadline = Date.now() + 8000;
-            for (let n = 0; !seen && Date.now() < deadline; n++) {
-                const probe = path.join(dir, `watch-probe-${n}.tmp`);
-                probes.push(probe);
-                fs.writeFileSync(probe, String(n));
-                for (let i = 0; i < 5 && !seen; i++) { await new Promise(resolve => setTimeout(resolve, 100)); }
-            }
-            assert.ok(seen, `${relativeDir} 폴더의 파일 감시가 8초 안에 준비되지 않았다`);
-        } finally {
-            subscriptions.forEach(s => s.dispose());
-            watcher.dispose();
-            probes.forEach(probe => fs.rmSync(probe, { force: true }));
-        }
-    }
-
-    test('선택한 워크스페이스 프리셋의 내용 변경을 반영한다', async function () {
-        const folder = vscode.workspace.workspaceFolders?.[0];
-        if (!folder) { this.skip(); }
-        await vscode.extensions.getExtension('Munseop.taskhub')?.activate();
-        const vscodeDir = path.join(folder!.uri.fsPath, '.vscode');
-        const createdVscodeDir = !fs.existsSync(vscodeDir);
-        const presetsDir = path.join(vscodeDir, 'presets');
-        const createdPresetsDir = !fs.existsSync(presetsDir);
-        const presetPath = path.join(presetsDir, `preset-${presetName}.json`);
-        const config = vscode.workspace.getConfiguration('taskhub');
-        const originalInfo = vscode.window.showInformationMessage;
-        (vscode.window as any).showInformationMessage = () => Promise.resolve(undefined);
-        try {
-            fs.mkdirSync(presetsDir, { recursive: true });
-            await waitForWatcherReady(folder!, presetsDir);
-            fs.writeFileSync(presetPath, JSON.stringify(presetActions('presetWatch.old')));
-            await config.update('preset.selected', `${folder!.name}:${presetName}`, vscode.ConfigurationTarget.Global);
-            await waitForCommand(buildActionCommandId('presetWatch.old'), true);
-
-            fs.writeFileSync(presetPath, JSON.stringify(presetActions('presetWatch.new')));
-            await waitForCommand(buildActionCommandId('presetWatch.new'), true);
-            await waitForCommand(buildActionCommandId('presetWatch.old'), false);
-
-            fs.rmSync(presetPath);
-            await waitForCommand(buildActionCommandId('presetWatch.new'), false);
-        } finally {
-            await config.update('preset.selected', undefined, vscode.ConfigurationTarget.Global);
-            (vscode.window as any).showInformationMessage = originalInfo;
-            fs.rmSync(presetPath, { force: true });
-            if (createdPresetsDir) { fs.rmSync(presetsDir, { recursive: true, force: true }); }
-            if (createdVscodeDir) { fs.rmSync(vscodeDir, { recursive: true, force: true }); }
-        }
     });
 });

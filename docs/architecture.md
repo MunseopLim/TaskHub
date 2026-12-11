@@ -106,6 +106,7 @@ TaskHub/
 │   ├── sensorExample.ts               # Actions 빈 화면의 센서 예제 시작: 복사 위치·ID 충돌 계획, Python 3 확인 (예제 원본은 examples/sensor_pipeline, VSIX에 포함)
 │   ├── mcpSetup.ts                    # MCP 설정 복사: 내장 Node로 확장의 CLI를 실행하는 고정 런처·클라이언트 설정
 │   └── test/                          # Mocha + Node.js assert 테스트 (모듈별 *.test.ts)
+│       └── presetWatcher.integration.ts # 별도 VS Code 호스트에서 프리셋 파일 감시 검증
 ├── schema/
 │   ├── actions.schema.json       # actions.json 스키마 및 검증
 │   ├── links.schema.json         # links.json 스키마 및 검증
