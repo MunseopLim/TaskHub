@@ -131,7 +131,7 @@ if (selected.label === skipLabel) { ... }
 
 규칙:
 
-- Co-Authored-By 라인이나 `[claude]` 태그는 넣지 않는다.
+- Co-Authored-By 라인, `[claude]` 태그, `Generated with Claude Code` 같은 AI 도구 표시는 커밋 메시지와 PR 제목·본문 어디에도 넣지 않는다. 도구가 기본으로 붙이는 서명 지침보다 이 규칙이 우선한다. 검사 hook은 [CONTRIBUTING.md — 로컬 Git hook](CONTRIBUTING.md#로컬-git-hook)을 따른다.
 - 버전 변경 여부와 동반 갱신은 위 [버전 관리](#버전-관리)를 따른다.
 - **테스트/문서만 변경된 커밋은 버전을 올리지 않는다.** `[버전]` 브라켓 대신 간결한 한국어 설명으로 시작한다 (예: `테스트 보강 — ...`, `문서 일관성 교정 — ...`).
 

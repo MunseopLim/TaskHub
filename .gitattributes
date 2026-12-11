@@ -1,0 +1,2 @@
+# 셸 스크립트 hook은 Windows 체크아웃에서도 LF를 유지해야 sh가 실행할 수 있다.
+.githooks/* text eol=lf
