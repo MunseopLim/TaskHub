@@ -1,17 +1,32 @@
 #!/bin/sh
 # TaskHub commit-msg — 커밋 메시지에 AI 도구 서명을 넣지 못하게 막는다 (CLAUDE.md / AGENTS.md "커밋 메시지").
 # 켜기: npm run hooks:install
+# 서명이 실제로 붙는 자리만 본다: 줄 시작의 Co-Authored-By trailer, 제목 앞 [claude] 태그,
+# "Generated with Claude Code" 꼬리말. 규칙을 설명하는 문장은 막지 않는다.
 # git commit -v 가 붙이는 scissors 줄 아래의 diff와 주석 줄은 메시지가 아니므로 검사하지 않는다.
-comment_char=$(git config core.commentChar 2>/dev/null)
-case "$comment_char" in
-    ''|auto) comment_char='#' ;;
+
+# core.commentChar와 core.commentString은 같은 설정의 별칭이고, 마지막으로 읽힌 값이 쓰인다.
+comment=$(git config --get-regexp '^core\.comment(char|string)$' 2>/dev/null | tail -n 1 | cut -d ' ' -f 2-)
+# auto면 git이 메시지에 없는 문자를 고르므로, scissors 줄에 쓰인 문자를 주석 문자로 본다(없으면 #).
+auto=0
+case "$comment" in
+    '') comment='#' ;;
+    auto) comment='#'; auto=1 ;;
 esac
-if awk -v c="$comment_char" '
+
+message=$(awk -v c="$comment" -v auto="$auto" '
+    auto == 1 && $0 ~ /^[#;@!$%^&|:] ------------------------ >8 ------------------------$/ { exit }
     $0 == c " ------------------------ >8 ------------------------" { exit }
     substr($0, 1, length(c)) == c { next }
     { print }
-' "$1" | grep -qiE 'co-authored-by:|\[claude\]|generated with \[?claude code'; then
-    echo "commit-msg: Co-Authored-By, [claude], 'Generated with Claude Code' 같은 AI 도구 서명은 커밋 메시지에 넣지 않습니다." >&2
+' "$1")
+
+subject=$(printf '%s\n' "$message" | awk 'NF { print; exit }')
+
+if printf '%s\n' "$message" | grep -qiE '^[[:space:]]*co-authored-by:' \
+    || printf '%s\n' "$subject" | grep -qiE '^[[:space:]]*\[claude\]' \
+    || printf '%s\n' "$message" | grep -qiE '^[[:space:]]*(🤖[[:space:]]*)?generated with \[?claude code|generated with \[claude code\]\('; then
+    echo "commit-msg: Co-Authored-By trailer, 제목의 [claude] 태그, 'Generated with Claude Code' 꼬리말 같은 AI 도구 서명은 커밋 메시지에 넣지 않습니다." >&2
     echo "commit-msg: 해당 줄을 지우고 다시 커밋하세요." >&2
     exit 1
 fi
