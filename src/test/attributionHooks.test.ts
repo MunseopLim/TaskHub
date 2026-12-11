@@ -64,9 +64,10 @@ suite('AI 도구 서명 차단 hook', function () {
         fs.writeFileSync(path.join(dir, 'sub', 'clean.md'), `본문\n\n${TRAILER}\n`);
     });
 
-    teardown(() => {
-        // Windows는 방금 끝난 git 프로세스가 놓지 않은 파일을 잠시 EPERM으로 거부한다.
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    teardown(async () => {
+        // rmSync의 네이티브 삭제는 Windows의 읽기 전용 Git 객체에서 EPERM을 반복한다(releaseVersion.test.ts와 같다).
+        // 비동기 rm은 쓰기 속성을 복구하고 실제 파일 잠금만 제한적으로 재시도한다.
+        await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     });
 
     test('Claude Code hook은 커밋·PR 명령에 들어간 서명을 막는다', () => {
@@ -192,9 +193,16 @@ suite('AI 도구 서명 차단 hook', function () {
         if (gitVersionAtLeast(2, 45)) { variants.push(['core.commentString=//', ['-c', 'core.commentString=//']]); }
         for (const [name, extra] of variants) {
             const repo = fs.mkdtempSync(path.join(dir, 'repo-'));
+            // 러너의 시스템·전역 Git 설정(fsmonitor 등)과 자동 GC가 임시 저장소에 백그라운드 핸들을 남기지 않게 한다.
+            // Git for Windows는 장치 경로를 config 파일로 열지 못하므로 빈 파일을 쓴다.
+            const globalConfig = path.join(dir, 'empty-gitconfig');
+            fs.writeFileSync(globalConfig, '');
+            const env: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: globalConfig };
+            for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) { delete env[key]; }
             const git = (...args: string[]) => spawnSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com',
-                '-c', 'core.hooksPath=hooks', '-c', 'core.editor=true', '-c', 'commit.gpgsign=false', ...extra, ...args],
-            { cwd: repo, encoding: 'utf8' });
+                '-c', 'core.hooksPath=hooks', '-c', 'core.editor=true', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0',
+                '-c', 'core.fsmonitor=false', ...extra, ...args],
+            { cwd: repo, encoding: 'utf8', env });
             assert.strictEqual(git('init', '-q').status, 0);
             fs.mkdirSync(path.join(repo, 'hooks'));
             fs.copyFileSync(COMMIT_MSG_HOOK, path.join(repo, 'hooks', 'commit-msg'));
