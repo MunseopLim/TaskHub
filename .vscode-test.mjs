@@ -8,7 +8,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const version = process.env.TASKHUB_TEST_VERSION ?? '1.145.2';
 const minimumCompatibility = version === '1.75.0';
 
-function prepareProfile(userDataDir) {
+function prepareProfile(userDataDir, extraArgs = []) {
     // 스케줄러 통합 테스트는 별도 컨트롤러를 만들고 직접 활성화한다.
     mkdirSync(join(userDataDir, 'User'), { recursive: true });
     writeFileSync(join(userDataDir, 'User', 'settings.json'), JSON.stringify({ 'taskhub.aiScheduler.enabled': false }));
@@ -19,6 +19,7 @@ function prepareProfile(userDataDir) {
         '--disable-background-timer-throttling',
         '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding',
+        ...extraArgs,
         // test-cli가 뒤에 붙이는 workspace 경로를 미등록 Chromium 옵션의
         // 값으로 소비하지 않도록 VS Code가 아는 옵션을 마지막에 둔다.
         `--user-data-dir=${userDataDir}`,
@@ -48,12 +49,15 @@ if (!minimumCompatibility) {
         title: 'Initial preset action',
         action: { description: 'Initial preset action', tasks: [{ id: 'run', type: 'shell', command: 'echo' }] },
     }]));
+    const profileDir = join(directory, 'profile');
     tests.push({
         label: 'preset-watch',
         version,
         files: 'out/test/presetWatcher.integration.js',
         workspaceFolder,
-        launchArgs: prepareProfile(join(directory, 'profile')),
+        // 실패하면 테스트가 VS Code 파일 감시 로그(trace)를 읽어 이벤트가 끊긴 단계를 보고한다.
+        launchArgs: prepareProfile(profileDir, ['--log=trace']),
+        env: { TASKHUB_TEST_LOGS_DIR: join(profileDir, 'logs') },
     });
 }
 
