@@ -101,4 +101,18 @@ suite('주간 리뷰 자동 병합 판정', () => {
         assert.match(workflow, /node \.github\/scripts\/weekly-review-gate\.cjs/);
         assert.match(workflow, /trap .*--disable-auto/);
     });
+
+    test('워크플로는 같은 저장소의 주간 리뷰 브랜치에서 main으로 연 PR에서만 실행한다', () => {
+        // Windows checkout의 CRLF에서도 같은 조건을 읽는다.
+        const workflow = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'weekly-review-auto-merge.yml'), 'utf8')
+            .replace(/\r\n/g, '\n');
+        const condition = /^    if: >-\n((?:      .*\n)+)/m.exec(workflow)?.[1].replace(/\s+/g, ' ').trim();
+        assert.ok(condition, 'gate job의 if 조건을 찾지 못했다');
+        const clauses = condition.split(' && ');
+        assert.deepStrictEqual(clauses, [
+            "startsWith(github.head_ref, 'claude/weekly-review/')",
+            'github.event.pull_request.head.repo.full_name == github.repository',
+            "github.event.pull_request.base.ref == 'main'",
+        ]);
+    });
 });
