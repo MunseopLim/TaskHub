@@ -142,6 +142,177 @@ suite('History — CLI·MCP 실행 로그', () => {
         assert.strictEqual(errors.length, 1);
     });
 
+    suite('제목의 개수', () => {
+        /** VS Code는 접히거나 가려진 뷰에 getChildren을 부르지 않는다. 그 상태를 visible로 흉내 낸다. */
+        function makeView(visible: boolean) {
+            return { title: '', visible } as unknown as vscode.TreeView<never>;
+        }
+
+        function deferred<T>() {
+            let resolve!: (value: T) => void;
+            const promise = new Promise<T>(r => { resolve = r; });
+            return { promise, resolve };
+        }
+
+        const settle = () => new Promise(resolve => setImmediate(resolve));
+
+        test('그린 뒤 접힌 뷰에 기록이 더해져도 제목 개수를 다시 센다', async () => {
+            let cliRuns: HistoryEntry[] = [historyEntryFromRunLog(summary({ startedAt: 5_000 }), folder)];
+            let loads = 0;
+            const provider = new HistoryProvider(makeContext(), {
+                getMaxItems: () => 10,
+                loadRunLogEntries: async () => { loads++; return { entries: cliRuns, scannedFolderUris: [folder] }; },
+            });
+            const view = makeView(true);
+            provider.view = view as never;
+            provider.addHistoryEntry(stored('ide', 1));
+            await provider.getChildren();
+            assert.strictEqual(view.title, t('실행 기록 (2)', 'History (2)'));
+
+            (view as { visible: boolean }).visible = false;
+            provider.addHistoryEntry(stored('ide-2', 2));
+            await settle();
+            assert.strictEqual(view.title, t('실행 기록 (3)', 'History (3)'), '접힌 뷰의 제목이 마지막으로 그린 개수에 머문다');
+
+            // CLI 실행이 로그로만 생겨도 실행 로그 감시의 refresh로 센다.
+            cliRuns = [...cliRuns, historyEntryFromRunLog(summary({ runId: 'b.log', startedAt: 6_000 }), folder)];
+            provider.refresh();
+            await settle();
+            assert.strictEqual(view.title, t('실행 기록 (4)', 'History (4)'));
+
+            // 보이는 뷰는 getChildren이 세므로 따로 읽지 않는다.
+            (view as { visible: boolean }).visible = true;
+            const before = loads;
+            provider.refresh();
+            await settle();
+            assert.strictEqual(loads, before, '보이는 뷰에서도 개수를 따로 셌다');
+        });
+
+        const empty: RunLogHistoryLoad = { entries: [], scannedFolderUris: [folder] };
+        const oneCliRun: RunLogHistoryLoad = {
+            entries: [historyEntryFromRunLog(summary({ startedAt: 5_000 }), folder)],
+            scannedFolderUris: [folder],
+        };
+
+        /** 실행 로그 읽기를 테스트가 하나씩 끝내는 provider를 한 번 그린 뒤 접은 상태로 돌려준다. */
+        async function renderedThenCollapsed(getMaxItems: () => number = () => 10) {
+            const pending: Array<ReturnType<typeof deferred<RunLogHistoryLoad>>> = [];
+            const provider = new HistoryProvider(makeContext(), {
+                getMaxItems,
+                loadRunLogEntries: () => {
+                    const next = deferred<RunLogHistoryLoad>();
+                    pending.push(next);
+                    return next.promise;
+                },
+            });
+            const view = makeView(true);
+            provider.view = view as never;
+            const first = provider.getChildren();
+            pending[0].resolve(empty);
+            await first;
+            pending.length = 0;
+            (view as { visible: boolean }).visible = false;
+            return { provider, pending, view };
+        }
+
+        test('세는 중에 온 refresh는 끝난 뒤 한 번으로 모으고 마지막 상태를 제목에 남긴다', async () => {
+            const { provider, pending, view } = await renderedThenCollapsed();
+            provider.addHistoryEntry(stored('a', 1));
+            provider.addHistoryEntry(stored('b', 2));
+            provider.addHistoryEntry(stored('c', 3));
+            assert.strictEqual(pending.length, 1, 'refresh마다 실행 로그를 따로 읽었다');
+
+            pending[0].resolve(empty);
+            await settle();
+            assert.strictEqual(pending.length, 2, '세는 중에 온 refresh를 다시 세지 않았다');
+            pending[1].resolve(empty);
+            await settle();
+            assert.strictEqual(pending.length, 2);
+            assert.strictEqual(view.title, t('실행 기록 (3)', 'History (3)'));
+        });
+
+        test('늦게 끝난 세기가 그 뒤에 시작한 getChildren의 개수를 덮지 않는다', async () => {
+            const { provider, pending, view } = await renderedThenCollapsed();
+            provider.addHistoryEntry(stored('a', 1));
+            (view as { visible: boolean }).visible = true;
+            const rendering = provider.getChildren();
+            assert.strictEqual(pending.length, 2);
+
+            pending[1].resolve(oneCliRun);
+            await rendering;
+            assert.strictEqual(view.title, t('실행 기록 (2)', 'History (2)'));
+            pending[0].resolve(empty);
+            await settle();
+            assert.strictEqual(view.title, t('실행 기록 (2)', 'History (2)'), '먼저 시작한 세기가 나중 개수를 덮었다');
+        });
+
+        test('늦게 끝난 getChildren이 그 뒤에 시작한 세기의 개수를 덮지 않는다', async () => {
+            const { provider, pending, view } = await renderedThenCollapsed();
+            (view as { visible: boolean }).visible = true;
+            provider.addHistoryEntry(stored('a', 1));
+            const rendering = provider.getChildren();
+            // 그리는 중에 뷰가 접히고 새 실행 로그가 생겼다.
+            (view as { visible: boolean }).visible = false;
+            provider.refresh();
+            assert.strictEqual(pending.length, 2);
+
+            pending[1].resolve(oneCliRun);
+            await settle();
+            assert.strictEqual(view.title, t('실행 기록 (2)', 'History (2)'));
+            pending[0].resolve(empty);
+            await rendering;
+            assert.strictEqual(view.title, t('실행 기록 (2)', 'History (2)'), '먼저 시작한 getChildren이 나중 개수를 덮었다');
+        });
+
+        test('뷰가 없거나 한 번도 그리지 않았으면 실행 로그를 읽지 않고 저장된 개수를 쓴다', async () => {
+            let loads = 0;
+            const provider = new HistoryProvider(makeContext(), {
+                getMaxItems: () => 10,
+                loadRunLogEntries: async () => { loads++; return oneCliRun; },
+            });
+            // 활성화 중 복구의 refresh는 TreeView를 만들기 전에 온다.
+            provider.addHistoryEntry(stored('a', 1));
+            const view = makeView(false);
+            provider.view = view as never;
+            provider.addHistoryEntry(stored('b', 2));
+            await settle();
+            assert.strictEqual(loads, 0, 'History를 열지 않았는데 실행 로그를 읽었다');
+            assert.strictEqual(view.title, t('실행 기록 (2)', 'History (2)'));
+        });
+
+        test('세기가 실패해도 다음 refresh에서 다시 센다', async () => {
+            let failNext = false;
+            const { provider, pending, view } = await renderedThenCollapsed(() => {
+                if (failNext) {
+                    failNext = false;
+                    throw new Error('boom');
+                }
+                return 10;
+            });
+            failNext = true;
+            provider.refresh();
+            pending[0].resolve(empty);
+            await settle();
+            provider.refresh();
+            assert.strictEqual(pending.length, 2, '실패한 세기가 진행 중 표시를 풀지 않았다');
+            pending[1].resolve(oneCliRun);
+            await settle();
+            assert.strictEqual(view.title, t('실행 기록 (1)', 'History (1)'));
+        });
+
+        test('dispose 뒤에는 이어 세지 않고 제목도 바꾸지 않는다', async () => {
+            const { provider, pending, view } = await renderedThenCollapsed();
+            provider.refresh();
+            provider.refresh();
+            const before = view.title;
+            provider.dispose();
+            pending[0].resolve(oneCliRun);
+            await settle();
+            assert.strictEqual(pending.length, 1, 'dispose 뒤에 실행 로그를 다시 읽었다');
+            assert.strictEqual(view.title, before);
+        });
+    });
+
     suite('숨기기와 모두 지우기', () => {
         const otherFolder = 'file:///workspace-b';
 
