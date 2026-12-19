@@ -1,6 +1,7 @@
 name: Weekly review auto-merge
 
-# 주간 리뷰 예약 작업이 여는 PR(claude/weekly-review/* 브랜치)만 다룬다.
+# 주간 리뷰 예약 작업이 main으로 여는 PR(claude/weekly-review/* 브랜치)만 다룬다.
+# 다른 브랜치를 대상으로 한 PR에는 auto-merge를 켜지 않는다(그 브랜치의 보호 규칙을 전제할 수 없다).
 # 바뀐 파일이 모두 문서·테스트이면 auto-merge(squash)를 켜고, 하나라도 벗어나면 끈다.
 # 판정 규칙은 .github/scripts/weekly-review-gate.cjs 에 있고 src/test/weeklyReviewGate.test.ts 가 고정한다.
 # 실제 병합은 ruleset의 필수 체크가 모두 통과한 뒤 GitHub이 한다.
@@ -25,6 +26,7 @@ jobs:
     if: >-
       startsWith(github.head_ref, 'claude/weekly-review/')
       && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
