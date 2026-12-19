@@ -713,8 +713,8 @@ export function computeDisambiguatedHistoryLabels(history: HistoryEntry[]): (str
  * `HistoryItem` constructor, which only runs when `getChildren()` is
  * called. Firing `historyProvider.refresh()` here re-emits the
  * `onDidChangeTreeData` event; VS Code calls `getChildren()` again only
- * if the view is visible, so the cost while hidden is essentially nil
- * (one event emission per `intervalMs`).
+ * if the view is visible. While hidden, a view that was rendered once also
+ * recounts its title (one cached run-log scan per `intervalMs`).
  *
  * Returns a `Disposable` so the caller can attach it to
  * `context.subscriptions` and ensure the timer stops on extension
@@ -878,8 +878,13 @@ export class HistoryProvider implements vscode.TreeDataProvider<HistoryItem>, vs
     private saveErrorReported = false;
     private visibilitySaveErrorReported = false;
 
-    /** 마지막으로 그린 행 수. 실행 로그에서 읽은 행이 있으면 저장된 항목 수와 다르다. */
+    /** 마지막으로 센 행 수. 실행 로그에서 읽은 행이 있으면 저장된 항목 수와 다르다. */
     private displayedCount: number | undefined;
+    /** 개수 세기마다 올린다. 늦게 끝난 세기가 더 나중에 시작한 세기의 개수를 덮지 않게 한다. */
+    private countGeneration = 0;
+    private hiddenRecountRunning = false;
+    private hiddenRecountAgain = false;
+    private disposed = false;
     private runLogLoadErrorReported = false;
 
     constructor(
@@ -895,9 +900,41 @@ export class HistoryProvider implements vscode.TreeDataProvider<HistoryItem>, vs
     refresh(): void {
         this._onDidChangeTreeData.fire();
         this.updateTitle();
+        this.recountWhileHidden();
+    }
+
+    /**
+     * 접히거나 가려진 뷰에는 VS Code가 getChildren을 부르지 않아 제목에 마지막으로 그린 개수가 남는다.
+     * 접힌 뷰의 머리글에는 제목이 보이므로 개수만 따로 센다. 한 실행에도 refresh가 여러 번 오므로
+     * 세는 중에 온 요청은 끝난 뒤 한 번으로 모은다. 한 번도 그리지 않은 뷰는 실행 로그를 읽지 않고
+     * 저장된 개수를 둔다 — History를 열지 않은 창에서 로그를 읽지 않게 하는 지연 로드를 지킨다.
+     */
+    private recountWhileHidden(): void {
+        if (this.disposed || !this.view || this.view.visible || this.displayedCount === undefined) { return; }
+        if (this.hiddenRecountRunning) {
+            this.hiddenRecountAgain = true;
+            return;
+        }
+        this.hiddenRecountRunning = true;
+        const generation = ++this.countGeneration;
+        void this.getDisplayedHistory().then(history => {
+            if (!this.disposed && generation === this.countGeneration) {
+                this.displayedCount = history.length;
+                this.updateTitle();
+            }
+        }, () => {
+            // 개수를 세지 못하면 이전 제목을 둔다. 다시 보이면 getChildren이 센다.
+        }).finally(() => {
+            this.hiddenRecountRunning = false;
+            if (this.hiddenRecountAgain) {
+                this.hiddenRecountAgain = false;
+                this.recountWhileHidden();
+            }
+        });
     }
 
     dispose(): void {
+        this.disposed = true;
         this._onDidChangeTreeData.dispose();
     }
 
@@ -914,11 +951,14 @@ export class HistoryProvider implements vscode.TreeDataProvider<HistoryItem>, vs
 
     async getChildren(element?: HistoryItem): Promise<HistoryItem[]> {
         if (element) { return []; }
+        const generation = ++this.countGeneration;
         const history = await this.getDisplayedHistory();
         // Refresh the view title (count) lazily — activation no longer
         // calls refresh(), so we update here on the first render.
-        this.displayedCount = history.length;
-        this.updateTitle();
+        if (generation === this.countGeneration) {
+            this.displayedCount = history.length;
+            this.updateTitle();
+        }
         const labels = computeDisambiguatedHistoryLabels(history);
         return history.map((entry, idx) => new HistoryItem(entry, labels[idx]));
     }
